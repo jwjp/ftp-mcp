@@ -1,0 +1,33 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+
+const serverFile = fileURLToPath(new URL('../src/server.js', import.meta.url));
+
+for (const mode of ['legacy', 'auto']) {
+  test(`stdio MCP ${mode} handshake exposes guarded tools`, async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-protocol-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [serverFile],
+      env: { ...process.env, FTP_HOST: '127.0.0.1', FTP_USER: 'test', FTP_PASS: 'test', FTP_REMOTE_ROOT: '/', FTP_LOCAL_ROOT: root }
+    });
+    const client = new Client({ name: 'ftp-workspace-test', version: '1.0.0' }, { versionNegotiation: { mode } });
+    try {
+      await client.connect(transport);
+      const tools = await client.listTools();
+      assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['ftp_download', 'ftp_list', 'ftp_preview_upload', 'ftp_upload']);
+      const blocked = await client.callTool({ name: 'ftp_download', arguments: { path: '../secret' } });
+      assert.equal(blocked.isError, true);
+      assert.match(blocked.content[0].text, /relative POSIX|parent/i);
+    } finally {
+      await client.close();
+    }
+  });
+}

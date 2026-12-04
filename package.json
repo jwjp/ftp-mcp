@@ -1,0 +1,26 @@
+{
+  "name": "@jwjp/ftp-workspace-mcp",
+  "version": "0.1.0",
+  "description": "A guarded, language-agnostic FTP/FTPS MCP server for local AI coding workflows",
+  "type": "module",
+  "bin": {
+    "ftp-workspace-mcp": "./src/server.js"
+  },
+  "files": ["src/", "README.md", "LICENSE"],
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "basic-ftp": "^6.2.6",
+    "zod": "^4.6.7"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.4.0"
+  }
+}
