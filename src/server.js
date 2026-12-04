@@ -20,7 +20,7 @@ function tool(fn) {
 }
 
 export function createServer(workspace) {
-  const server = new McpServer({ name: 'ftp-workspace-mcp', version: '0.2.0' }, {
+  const server = new McpServer({ name: 'ftp-workspace-mcp', version: '0.2.1' }, {
     instructions: 'Use relative paths beneath the configured roots. List or download only needed files. Call remote_preview_upload before remote_upload. There are no delete or recursive sync tools.'
   });
   server.registerTool('remote_list', {

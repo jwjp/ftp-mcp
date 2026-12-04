@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,8 +27,10 @@ function fakeClient(files) {
       }
       return [...entries.values()];
     },
-    async downloadTo(target, name) { await fs.writeFile(target, files.get(name)); },
-    async uploadFrom(source, name) { files.set(name, await fs.readFile(source)); }
+    async downloadTo(target, name) { target.end(files.get(name)); await once(target, 'finish'); },
+    async uploadFrom(source, name) { files.set(name, Buffer.from(source)); },
+    async rename(from, to) { files.set(to, files.get(from)); files.delete(from); },
+    async remove(name) { files.delete(name); }
   };
 }
 
@@ -77,6 +80,32 @@ test('upload requires preview and detects local or remote changes', async t => {
   const third = await workspace.previewUpload('src/a.php');
   assert.equal((await workspace.upload('src/a.php', third.uploadToken)).status, 'uploaded');
   assert.equal(files.get('src/a.php').toString(), 'newer');
+});
+
+test('download enforces the byte cap even when the remote listing understates size', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const files = new Map([['too-big.txt', Buffer.alloc(2048)]]);
+  const fake = fakeClient(files);
+  const listed = fake.list;
+  fake.list = async dir => (await listed(dir)).map(item => ({ ...item, size: 1 }));
+  const workspace = new FtpWorkspace({ host: 'example', port: 21, user: 'u', password: 'p', secure: false, remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  await assert.rejects(workspace.download('too-big.txt'), /REMOTE_MAX_FILE_BYTES/);
+  await assert.rejects(fs.stat(path.join(root, 'too-big.txt')), { code: 'ENOENT' });
+});
+
+test('failed staged replacement leaves original remote bytes intact and cleans the stage', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'a.php'), 'new');
+  const files = new Map([['a.php', Buffer.from('old')]]);
+  const fake = fakeClient(files);
+  fake.rename = async () => { throw new Error('rename refused'); };
+  const workspace = new FtpWorkspace({ host: 'example', port: 21, user: 'u', password: 'p', secure: false, remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  const preview = await workspace.previewUpload('a.php');
+  await assert.rejects(workspace.upload('a.php', preview.uploadToken), /rename refused/);
+  assert.equal(files.get('a.php').toString(), 'old');
+  assert.deepEqual([...files.keys()], ['a.php']);
 });
 
 test('configuration requires an existing local root and validates FTP mode', async t => {

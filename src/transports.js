@@ -1,6 +1,7 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { Client as FtpClient, FileType } from 'basic-ftp';
 import SftpClient from 'ssh2-sftp-client';
 import { UserError } from './paths.js';
@@ -19,7 +20,29 @@ export class FtpTransport {
   async cd(root) { await this.client.cd(root); }
   async list(relative) { return this.client.list(relative); }
   async downloadTo(local, relative) { await this.client.downloadTo(local, relative); }
-  async uploadFrom(local, relative) { await this.client.uploadFrom(local, relative); }
+  async uploadFrom(data, relative) { await this.client.uploadFrom(Readable.from([data]), relative); }
+  async rename(from, to, replace) {
+    if (!replace) {
+      await this.client.rename(from, to);
+      return null;
+    }
+    // FTP RNTO often refuses an existing destination. Keep the original under
+    // a backup name until the staged file takes its place.
+    const parent = path.posix.dirname(to);
+    const backup = path.posix.join(parent === '.' ? '' : parent, `.mcp-backup-${randomUUID()}.tmp`);
+    await this.client.rename(to, backup);
+    try {
+      await this.client.rename(from, to);
+    } catch (error) {
+      try { await this.client.rename(backup, to); }
+      catch { throw new UserError(`Upload replacement failed; original may remain at ${backup}.`); }
+      throw error;
+    }
+    try { await this.client.remove(backup); }
+    catch { return `Upload succeeded, but the previous version remains at ${backup}; remove it manually.`; }
+    return null;
+  }
+  async remove(relative) { await this.client.remove(relative); }
   async close() { this.client.close(); }
 }
 
@@ -59,7 +82,13 @@ export class SftpTransport {
     }));
   }
   async downloadTo(local, relative) { await this.client.get(this.remote(relative), local); }
-  async uploadFrom(local, relative) { await this.client.put(local, this.remote(relative)); }
+  async uploadFrom(data, relative) { await this.client.put(data, this.remote(relative)); }
+  async rename(from, to, replace) {
+    if (replace) await this.client.posixRename(this.remote(from), this.remote(to));
+    else await this.client.rename(this.remote(from), this.remote(to));
+    return null;
+  }
+  async remove(relative) { await this.client.delete(this.remote(relative), true); }
   async close() { await this.client.end(); }
 }
 

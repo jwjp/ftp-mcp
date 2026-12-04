@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -52,8 +53,11 @@ test('SFTP transport verifies host key and supports single-file workflow', async
       }
       return dir === '/project' ? [...names.values(), { name: 'link', type: 'l', size: 0 }] : [...names.values()];
     },
-    async get(remote, target) { await fs.writeFile(target, files.get(remote)); },
-    async put(source, remote) { files.set(remote, await fs.readFile(source)); },
+    async get(remote, target) { target.end(files.get(remote)); await once(target, 'finish'); },
+    async put(source, remote) { files.set(remote, Buffer.from(source)); },
+    async posixRename(from, to) { files.set(to, files.get(from)); files.delete(from); },
+    async rename(from, to) { files.set(to, files.get(from)); files.delete(from); },
+    async delete(remote) { files.delete(remote); },
     async end() {}
   };
   const config = { protocol: 'sftp', host: 'example.com', port: 22, user: 'u', password: 'p', remoteRoot: '/project', localRoot: local, extra: [], maxBytes: 1024, sftpHostKeySha256: fingerprint };

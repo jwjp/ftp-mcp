@@ -105,14 +105,14 @@ Replace the script path and set the required variables locally before starting C
 4. `remote_preview_upload({"path":"src/example.php"})`. Review the path and both hashes. It returns an `uploadToken` when content differs.
 5. `remote_upload({"path":"src/example.php","uploadToken":"..."})` within ten minutes. A changed local or remote file invalidates the preview.
 
-Upload tokens are single-use and held only in the MCP process. Restarting it requires a fresh preview. The tool verifies remote bytes after upload. Replacement is not guaranteed to be atomic, so a failed transfer can leave a partial remote file. Use a separate deployment or backup process when interruption cannot be tolerated.
+Upload tokens are single-use and held only in the MCP process. Restarting it requires a fresh preview. Uploads first write and verify a temporary remote file, then rename it into place. For FTP replacement, the old file is briefly moved to a backup name because some servers refuse to rename over an existing file. If the final rename fails, the server attempts to restore the old file. For SFTP replacement, the server must support the `posix-rename@openssh.com` extension. The tool verifies remote bytes after the rename. A crash, lost connection, or server failure can still leave a temporary or backup file, and FTP replacement has a brief interval when the target name is absent. A replacement may also change file permissions. Use a separate deployment or backup process when interruption cannot be tolerated.
 
 ## Boundaries
 
 - Paths stay beneath fixed local and remote roots. Parent traversal, absolute paths, control characters, excluded entries, and discovered symlinks are rejected.
-- Each read and upload is limited by `REMOTE_MAX_FILE_BYTES`. If a remote server reports an incorrect size, more bytes may transfer before the post-transfer check rejects the file.
+- Each read and upload is limited by `REMOTE_MAX_FILE_BYTES`. Reads stop when the limit is exceeded, even if the server reports an incorrect size. A transfer may still buffer up to the configured limit in memory.
 - Remote symlink detection depends on the server listing and cannot prevent a server-side path change between validation and transfer.
-- No remote credentials or project files are stored in this repository. Downloads and previews use the operating system's temporary directory and remove those files afterward.
+- No remote credentials or project files are stored in this repository. Reads and previews use memory. Downloads create a temporary file beside the local target before renaming it; uploads create a temporary file beside the remote target and may briefly create a backup on FTP replacement. Cleanup is attempted after failure, but a connection loss can prevent it.
 
 ## Development
 

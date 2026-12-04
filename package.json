@@ -1,6 +1,6 @@
 {
   "name": "@jwjp/ftp-workspace-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A guarded FTP/SFTP MCP server for local AI coding workflows",
   "type": "module",
   "bin": {
