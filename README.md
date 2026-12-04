@@ -27,7 +27,7 @@ Set the following environment variables **in the environment that launches the M
 | `FTP_PASS` | FTP password |
 | `FTP_REMOTE_ROOT` | Absolute remote directory that contains the project, for example `/site` |
 | `FTP_LOCAL_ROOT` | Existing absolute local project directory |
-| `FTP_PORT` | Optional; default `21` |
+| `FTP_PORT` | Optional; default `21` for FTP/explicit FTPS, `990` for implicit FTPS |
 | `FTP_SECURE` | `true` for explicit FTPS (default), `implicit` for implicit FTPS, `false` for unencrypted FTP |
 | `FTP_EXCLUDE` | Optional comma-separated additional names or relative paths, such as `uploads,logs,cache` |
 | `FTP_MAX_FILE_BYTES` | Optional maximum size for a single transfer or preview; default 10 MiB, maximum 100 MiB |
@@ -77,6 +77,19 @@ claude mcp get ftp-workspace
 On Windows, use a path such as `C:/path/to/ftp-mcp/src/server.js`. Local scope stores the server definition for that project in your personal Claude Code configuration. Do not pass the FTP password through `--env` in a shell command, since it could be saved in shell history or MCP configuration. Restart Claude Code after changing user environment variables. Run `/mcp` inside Claude Code to check the connection, then ask it to call `ftp_list` with `{"path":""}`. See the [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp) for scopes and server status.
 
 For a team-shared setup, Claude Code also reads `.mcp.json` in a project root. Use environment-variable references such as `${FTP_PASS}` in that file and never commit a literal password. This server excludes `.mcp.json` from FTP transfers by default.
+
+### Codex
+
+The Codex desktop app, CLI, and IDE extension share MCP settings. Add the server through **Settings → MCP servers → Add server → STDIO**, or add this entry to your personal `~/.codex/config.toml` (on Windows, `%USERPROFILE%\.codex\config.toml`):
+
+```toml
+[mcp_servers.ftp_workspace]
+command = "node"
+args = ["C:/absolute/path/to/ftp-mcp/src/server.js"]
+env_vars = ["FTP_HOST", "FTP_USER", "FTP_PASS", "FTP_REMOTE_ROOT", "FTP_LOCAL_ROOT", "FTP_PORT", "FTP_SECURE", "FTP_EXCLUDE", "FTP_MAX_FILE_BYTES"]
+```
+
+Replace the script path and set the required FTP variables in the local environment before starting Codex. `env_vars` forwards named variables without storing their values in the TOML file. Restart Codex after changing the configuration. `codex mcp list` or `/mcp` shows the configured server. For one trusted project, the same entry can go in that project's `.codex/config.toml`. See the [Codex MCP guide](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
 
 ### Example assistant workflow
 
