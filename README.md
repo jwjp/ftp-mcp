@@ -32,7 +32,7 @@ Set the following environment variables **in the environment that launches the M
 | `FTP_EXCLUDE` | Optional comma-separated additional names or relative paths, such as `uploads,logs,cache` |
 | `FTP_MAX_FILE_BYTES` | Optional maximum size for a single transfer or preview; default 10 MiB, maximum 100 MiB |
 
-The built-in exclusion list blocks `.git`, `.env` and `.env.*`, `vendor`, and `node_modules` anywhere in the path. Extra entries match a directory or filename segment, or an exact relative path and its descendants. They are case-insensitive. For example, `uploads` blocks every directory named `uploads`, while `public/uploads` blocks only that subtree. Review exclusions for each project. Dependencies and generated files can be installed or built locally when appropriate.
+The built-in exclusion list blocks `.git`, `.env` and `.env.*`, `.mcp.json`, `vendor`, and `node_modules` anywhere in the path. Extra entries match a directory or filename segment, or an exact relative path and its descendants. They are case-insensitive. For example, `uploads` blocks every directory named `uploads`, while `public/uploads` blocks only that subtree. Review exclusions for each project. Dependencies and generated files can be installed or built locally when appropriate.
 
 ### VS Code with GitHub Copilot
 
@@ -64,6 +64,19 @@ Example personal configuration (replace both absolute paths):
 Define `MY_FTP_HOST`, `MY_FTP_USER`, and `MY_FTP_PASS` as user environment variables on the machine running Copilot. The `${NAME}` syntax is resolved by the Copilot harness. For other MCP clients, use that client's stdio configuration format and pass the same environment variables. On Windows, use absolute Windows paths with JSON escaped backslashes or forward slashes.
 
 After adding the server, ask your assistant to call `ftp_list` with an empty path. This verifies the connection without changing remote files. Then download only the files needed for the task.
+
+### Claude Code
+
+Claude Code can launch this same stdio server. Set the FTP environment variables from the table above in the environment that starts Claude Code. Then, from the **local project directory you want to edit**, register the server at local scope:
+
+```sh
+claude mcp add --scope local --transport stdio ftp-workspace -- node /absolute/path/to/ftp-mcp/src/server.js
+claude mcp get ftp-workspace
+```
+
+On Windows, use a path such as `C:/path/to/ftp-mcp/src/server.js`. Local scope stores the server definition for that project in your personal Claude Code configuration. Do not pass the FTP password through `--env` in a shell command, since it could be saved in shell history or MCP configuration. Restart Claude Code after changing user environment variables. Run `/mcp` inside Claude Code to check the connection, then ask it to call `ftp_list` with `{"path":""}`. See the [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp) for scopes and server status.
+
+For a team-shared setup, Claude Code also reads `.mcp.json` in a project root. Use environment-variable references such as `${FTP_PASS}` in that file and never commit a literal password. This server excludes `.mcp.json` from FTP transfers by default.
 
 ### Example assistant workflow
 

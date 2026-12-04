@@ -32,7 +32,7 @@ function fakeClient(files) {
 }
 
 test('rejects traversal, control characters, and excluded paths', () => {
-  for (const bad of ['../secret', 'a/../b', '/absolute', 'a\\b', 'a\r\nDELE x', 'a//b', '.env', '.env.production', 'vendor/a.php', 'a/node_modules/x']) {
+  for (const bad of ['../secret', 'a/../b', '/absolute', 'a\\b', 'a\r\nDELE x', 'a//b', '.env', '.env.production', '.mcp.json', 'vendor/a.php', 'a/node_modules/x']) {
     assert.throws(() => safePath(bad));
   }
   assert.equal(safePath('src/Controller.php'), 'src/Controller.php');

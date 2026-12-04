@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-const DEFAULT_EXCLUDES = ['.git', '.env', 'node_modules', 'vendor'];
+const DEFAULT_EXCLUDES = ['.git', '.env', '.mcp.json', 'node_modules', 'vendor'];
 
 export class UserError extends Error {}
 
