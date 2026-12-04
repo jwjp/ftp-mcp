@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { loadConfig } from '../src/config.js';
+import { SftpTransport } from '../src/transports.js';
+import { FtpWorkspace } from '../src/workspace.js';
+
+const hostKey = Buffer.from('test SSH host key');
+const fingerprint = createHash('sha256').update(hostKey).digest('base64').replace(/=+$/u, '');
+
+test('SFTP configuration selects port 22 and requires a pinned host key', async t => {
+  const local = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-sftp-'));
+  t.after(() => fs.rm(local, { recursive: true, force: true }));
+  const env = {
+    REMOTE_PROTOCOL: 'sftp', REMOTE_HOST: 'example.com', REMOTE_USER: 'u',
+    REMOTE_PASSWORD: 'p', REMOTE_ROOT: '/project', LOCAL_ROOT: local,
+    SFTP_HOST_KEY_SHA256: `SHA256:${fingerprint}`
+  };
+  const config = loadConfig(env);
+  assert.equal(config.port, 22);
+  assert.equal(config.protocol, 'sftp');
+  assert.equal(config.sftpHostKeySha256, fingerprint);
+  assert.throws(() => loadConfig({ ...env, SFTP_HOST_KEY_SHA256: '' }), /host key/i);
+  assert.throws(() => loadConfig({ ...env, REMOTE_PASSWORD: '' }), /REMOTE_PASSWORD|PRIVATE_KEY/i);
+  const key = path.join(local, 'id_ed25519');
+  await fs.writeFile(key, 'private key fixture');
+  assert.equal(loadConfig({ ...env, REMOTE_PASSWORD: '', SFTP_PRIVATE_KEY_FILE: key }).sftpPrivateKeyFile, key);
+});
+
+test('SFTP transport verifies host key and supports single-file workflow', async t => {
+  const local = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-sftp-'));
+  t.after(() => fs.rm(local, { recursive: true, force: true }));
+  const files = new Map([['/project/src/a.php', Buffer.from('old')]]);
+  const fake = {
+    async connect(options) {
+      assert.equal(options.hostVerifier(hostKey), true);
+      assert.equal(options.hostVerifier(Buffer.from('wrong key')), false);
+      assert.equal(options.password, 'p');
+    },
+    async exists(remote) { return remote === '/project' ? 'd' : false; },
+    async list(dir) {
+      const prefix = `${dir.replace(/\/$/u, '')}/`;
+      const names = new Map();
+      for (const [name, data] of files) {
+        if (!name.startsWith(prefix)) continue;
+        const rest = name.slice(prefix.length);
+        const first = rest.split('/')[0];
+        names.set(first, { name: first, type: rest.includes('/') ? 'd' : '-', size: rest.includes('/') ? 0 : data.length, modifyTime: Date.now() });
+      }
+      return dir === '/project' ? [...names.values(), { name: 'link', type: 'l', size: 0 }] : [...names.values()];
+    },
+    async get(remote, target) { await fs.writeFile(target, files.get(remote)); },
+    async put(source, remote) { files.set(remote, await fs.readFile(source)); },
+    async end() {}
+  };
+  const config = { protocol: 'sftp', host: 'example.com', port: 22, user: 'u', password: 'p', remoteRoot: '/project', localRoot: local, extra: [], maxBytes: 1024, sftpHostKeySha256: fingerprint };
+  const workspace = new FtpWorkspace(config, () => new SftpTransport(config, fake));
+  assert.deepEqual((await workspace.list()).map(item => item.name), ['src']);
+  await assert.rejects(workspace.download('link'), /symlink/i);
+  assert.equal((await workspace.download('src/a.php')).status, 'downloaded');
+  await fs.writeFile(path.join(local, 'src', 'a.php'), 'new');
+  const preview = await workspace.previewUpload('src/a.php');
+  assert.ok(preview.uploadToken);
+  assert.equal((await workspace.upload('src/a.php', preview.uploadToken)).status, 'uploaded');
+  assert.equal(files.get('/project/src/a.php').toString(), 'new');
+});
+
+test('SFTP transport reads a private key file without exposing it in results', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-key-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const key = path.join(dir, 'id_ed25519');
+  await fs.writeFile(key, 'test private key');
+  const transport = new SftpTransport({
+    host: 'example.com', port: 22, user: 'u', password: null,
+    sftpPrivateKeyFile: key, sftpPassphrase: 'passphrase', sftpHostKeySha256: fingerprint
+  }, {
+    async connect(options) {
+      assert.equal(options.privateKey.toString(), 'test private key');
+      assert.equal(options.passphrase, 'passphrase');
+      assert.equal(options.password, undefined);
+    },
+    async end() {}
+  });
+  await transport.access();
+  await transport.close();
+});

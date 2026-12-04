@@ -2,13 +2,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { Client, FileType } from 'basic-ftp';
+import { FileType } from 'basic-ftp';
 import { localPath, safePath, UserError } from './paths.js';
+import { createTransport } from './transports.js';
 
 const sha256 = data => createHash('sha256').update(data).digest('hex');
 
 export class FtpWorkspace {
-  constructor(config, clientFactory = () => new Client(30_000)) {
+  constructor(config, clientFactory = () => createTransport(config)) {
     this.config = config;
     this.clientFactory = clientFactory;
     this.previews = new Map();
@@ -17,11 +18,11 @@ export class FtpWorkspace {
   async withClient(action) {
     const client = this.clientFactory();
     try {
-      await client.access({ host: this.config.host, port: this.config.port, user: this.config.user, password: this.config.password, secure: this.config.secure });
+      await client.access();
       await client.cd(this.config.remoteRoot);
       return await action(client);
     } finally {
-      client.close();
+      await client.close();
     }
   }
 
@@ -58,13 +59,13 @@ export class FtpWorkspace {
     const entry = await this.entry(client, relative);
     if (!entry) return null;
     if (entry.type !== FileType.File) throw new UserError('Remote path is not a regular file.');
-    if (entry.size > this.config.maxBytes) throw new UserError('Remote file exceeds FTP_MAX_FILE_BYTES.');
+    if (entry.size > this.config.maxBytes) throw new UserError('Remote file exceeds REMOTE_MAX_FILE_BYTES.');
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-workspace-'));
     const temp = path.join(dir, 'file');
     try {
       await client.downloadTo(temp, relative);
       const stat = await fs.stat(temp);
-      if (stat.size > this.config.maxBytes) throw new UserError('Remote file exceeds FTP_MAX_FILE_BYTES.');
+      if (stat.size > this.config.maxBytes) throw new UserError('Remote file exceeds REMOTE_MAX_FILE_BYTES.');
       return await fs.readFile(temp);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
@@ -79,7 +80,7 @@ export class FtpWorkspace {
     });
     if (!stat) return { file, data: null };
     if (!stat.isFile()) throw new UserError('Local path is not a regular file.');
-    if (stat.size > this.config.maxBytes) throw new UserError('Local file exceeds FTP_MAX_FILE_BYTES.');
+    if (stat.size > this.config.maxBytes) throw new UserError('Local file exceeds REMOTE_MAX_FILE_BYTES.');
     return { file, data: await fs.readFile(file) };
   }
 
@@ -129,14 +130,14 @@ export class FtpWorkspace {
   async upload(relative, token) {
     relative = safePath(relative, this.config.extra);
     const preview = this.previews.get(token);
-    if (!preview || preview.relative !== relative || preview.expires < Date.now()) throw new UserError('Run ftp_preview_upload again; its token is missing or expired.');
+    if (!preview || preview.relative !== relative || preview.expires < Date.now()) throw new UserError('Run remote_preview_upload again; its token is missing or expired.');
     this.previews.delete(token);
     const local = await this.localFile(relative);
     if (!local.data || sha256(local.data) !== preview.localSha256) throw new UserError('Local file changed since the preview.');
     return this.withClient(async client => {
       const remote = await this.readRemote(client, relative);
       if ((remote === null ? null : sha256(remote)) !== preview.remoteSha256) throw new UserError('Remote file changed since the preview.');
-      // FTP cannot promise atomic replacement on every server. Verify the final bytes.
+      // Neither protocol promises atomic replacement through this tool. Verify the final bytes.
       await client.uploadFrom(local.file, relative);
       const uploaded = await this.readRemote(client, relative);
       if (!uploaded || sha256(uploaded) !== preview.localSha256) throw new UserError('Upload verification failed; inspect the remote file before retrying.');

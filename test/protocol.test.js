@@ -22,8 +22,8 @@ for (const mode of ['legacy', 'auto']) {
     try {
       await client.connect(transport);
       const tools = await client.listTools();
-      assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['ftp_download', 'ftp_list', 'ftp_preview_upload', 'ftp_upload']);
-      const blocked = await client.callTool({ name: 'ftp_download', arguments: { path: '../secret' } });
+      assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_download', 'remote_list', 'remote_preview_upload', 'remote_upload']);
+      const blocked = await client.callTool({ name: 'remote_download', arguments: { path: '../secret' } });
       assert.equal(blocked.isError, true);
       assert.match(blocked.content[0].text, /relative POSIX|parent/i);
     } finally {

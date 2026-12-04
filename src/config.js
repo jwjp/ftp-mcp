@@ -3,21 +3,54 @@ import path from 'node:path';
 import { relativePath, UserError } from './paths.js';
 
 export function loadConfig(env = process.env) {
-  const required = ['FTP_HOST', 'FTP_USER', 'FTP_PASS', 'FTP_REMOTE_ROOT', 'FTP_LOCAL_ROOT'];
-  for (const key of required) if (!env[key]) throw new UserError(`Missing ${key}.`);
-  if (/[\x00-\x1f\x7f]/u.test(env.FTP_HOST) || /[\x00-\x1f\x7f]/u.test(env.FTP_USER)) throw new UserError('Invalid FTP host or user.');
-  const secure = env.FTP_SECURE ?? 'true';
-  if (!['true', 'false', 'implicit'].includes(secure)) throw new UserError('FTP_SECURE must be true, false, or implicit.');
-  const port = Number(env.FTP_PORT || (secure === 'implicit' ? 990 : 21));
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new UserError('FTP_PORT must be 1–65535.');
-  const root = env.FTP_REMOTE_ROOT;
-  if (!root.startsWith('/') || root.includes('\\') || /[\x00-\x1f\x7f]/u.test(root)) throw new UserError('FTP_REMOTE_ROOT must be an absolute POSIX path.');
+  const get = (name, legacy) => env[name] ?? env[legacy];
+  const legacyProtocol = env.FTP_SECURE === 'false' ? 'ftp' : env.FTP_SECURE === 'implicit' ? 'ftps-implicit' : 'ftps';
+  const protocol = env.REMOTE_PROTOCOL ?? legacyProtocol;
+  if (!['ftp', 'ftps', 'ftps-implicit', 'sftp'].includes(protocol)) {
+    throw new UserError('REMOTE_PROTOCOL must be ftp, ftps, ftps-implicit, or sftp.');
+  }
+  const host = get('REMOTE_HOST', 'FTP_HOST');
+  const user = get('REMOTE_USER', 'FTP_USER');
+  const password = get('REMOTE_PASSWORD', 'FTP_PASS');
+  const root = get('REMOTE_ROOT', 'FTP_REMOTE_ROOT');
+  const local = get('LOCAL_ROOT', 'FTP_LOCAL_ROOT');
+  for (const [name, value] of [['REMOTE_HOST', host], ['REMOTE_USER', user], ['REMOTE_ROOT', root], ['LOCAL_ROOT', local]]) {
+    if (!value) throw new UserError(`Missing ${name}.`);
+  }
+  if (/[\x00-\x1f\x7f]/u.test(host) || /[\x00-\x1f\x7f]/u.test(user)) throw new UserError('Invalid remote host or user.');
+  if (!root.startsWith('/') || root.includes('\\') || /[\x00-\x1f\x7f]/u.test(root)) throw new UserError('REMOTE_ROOT must be an absolute POSIX path.');
   for (const part of root.split('/').filter(Boolean)) relativePath(part);
-  const localRoot = path.resolve(env.FTP_LOCAL_ROOT);
-  if (!fs.statSync(localRoot, { throwIfNoEntry: false })?.isDirectory()) throw new UserError('FTP_LOCAL_ROOT must exist and be a directory.');
-  const extra = (env.FTP_EXCLUDE || '').split(',').map(s => s.trim()).filter(Boolean);
+  const localRoot = path.resolve(local);
+  if (!fs.statSync(localRoot, { throwIfNoEntry: false })?.isDirectory()) throw new UserError('LOCAL_ROOT must exist and be a directory.');
+
+  const defaultPort = protocol === 'sftp' ? 22 : protocol === 'ftps-implicit' ? 990 : 21;
+  const port = Number(get('REMOTE_PORT', 'FTP_PORT') || defaultPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new UserError('REMOTE_PORT must be 1–65535.');
+  const extra = (get('REMOTE_EXCLUDE', 'FTP_EXCLUDE') || '').split(',').map(s => s.trim()).filter(Boolean);
   for (const item of extra) relativePath(item);
-  const maxBytes = Number(env.FTP_MAX_FILE_BYTES || 10 * 1024 * 1024);
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 100 * 1024 * 1024) throw new UserError('FTP_MAX_FILE_BYTES must be between 1 and 104857600.');
-  return { host: env.FTP_HOST, user: env.FTP_USER, password: env.FTP_PASS, port, secure: secure === 'implicit' ? 'implicit' : secure === 'true', remoteRoot: root, localRoot, extra, maxBytes };
+  const maxBytes = Number(get('REMOTE_MAX_FILE_BYTES', 'FTP_MAX_FILE_BYTES') || 10 * 1024 * 1024);
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 100 * 1024 * 1024) throw new UserError('REMOTE_MAX_FILE_BYTES must be between 1 and 104857600.');
+
+  let sftpPrivateKeyFile = null;
+  let sftpHostKeySha256 = null;
+  if (protocol === 'sftp') {
+    if (env.SFTP_PRIVATE_KEY_FILE) {
+      sftpPrivateKeyFile = path.resolve(env.SFTP_PRIVATE_KEY_FILE);
+      if (!fs.statSync(sftpPrivateKeyFile, { throwIfNoEntry: false })?.isFile()) throw new UserError('SFTP_PRIVATE_KEY_FILE must be an existing file.');
+    }
+    if (!password && !sftpPrivateKeyFile) throw new UserError('Set REMOTE_PASSWORD or SFTP_PRIVATE_KEY_FILE for SFTP.');
+    const fingerprint = env.SFTP_HOST_KEY_SHA256?.replace(/^SHA256:/u, '').replace(/=$/u, '');
+    if (!fingerprint || !/^[A-Za-z0-9+/]{43}$/u.test(fingerprint)) throw new UserError('Set SFTP_HOST_KEY_SHA256 to the trusted SSH host key SHA-256 fingerprint.');
+    sftpHostKeySha256 = fingerprint;
+  } else if (!password) {
+    throw new UserError('Missing REMOTE_PASSWORD.');
+  }
+
+  return {
+    protocol, host, user, password, port,
+    secure: protocol === 'ftps' ? true : protocol === 'ftps-implicit' ? 'implicit' : false,
+    remoteRoot: root, localRoot, extra, maxBytes,
+    sftpPrivateKeyFile, sftpPassphrase: env.SFTP_PASSPHRASE,
+    sftpHostKeySha256
+  };
 }
