@@ -12,11 +12,21 @@ The server has no recursive sync, remote delete, or shell execution tool. In ver
 
 ## Install
 
+Once the npm release is available, install the public `@jwjp/ftp-mcp` package globally. Its executable remains `ftp-workspace-mcp` to avoid a command name collision with the existing unscoped `ftp-mcp` package:
+
+```sh
+npm install -g @jwjp/ftp-mcp
+```
+
+Until that release, install from GitHub:
+
 ```sh
 git clone https://github.com/jwjp/ftp-mcp.git
 cd ftp-mcp
 npm ci
 ```
+
+The MCP examples below use the GitHub checkout. After a global npm install, set the MCP command to `ftp-workspace-mcp` and omit the script path and `node` argument.
 
 Set the following variables in the environment that launches the MCP server. Keep passwords, private keys, and passphrases out of the project, chat, Git, `CLAUDE.md`, and shared MCP configuration. `.env.example` is a reference only; this server does not load `.env` files.
 

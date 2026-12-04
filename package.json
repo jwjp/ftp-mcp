@@ -1,7 +1,13 @@
 {
-  "name": "@jwjp/ftp-workspace-mcp",
+  "name": "@jwjp/ftp-mcp",
   "version": "0.2.1",
   "description": "A guarded FTP/SFTP MCP server for local AI coding workflows",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jwjp/ftp-mcp.git"
+  },
+  "homepage": "https://github.com/jwjp/ftp-mcp#readme",
+  "bugs": "https://github.com/jwjp/ftp-mcp/issues",
   "type": "module",
   "bin": {
     "ftp-workspace-mcp": "./src/server.js"
@@ -25,6 +31,9 @@
     "zod": "^4.6.7"
   },
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "devDependencies": {
     "@modelcontextprotocol/client": "^2.4.0"
   }
