@@ -10,7 +10,7 @@
   "bugs": "https://github.com/jwjp/ftp-mcp/issues",
   "type": "module",
   "bin": {
-    "ftp-workspace-mcp": "./src/server.js"
+    "ftp-workspace-mcp": "src/server.js"
   },
   "files": [
     "src/",
