@@ -45,7 +45,7 @@ export function createServer(workspace) {
   return server;
 }
 
-if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(import.meta.filename) === realpathSync(process.argv[1])) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync.native(import.meta.filename) === realpathSync.native(process.argv[1])) {
   try {
     const workspace = new FtpWorkspace(loadConfig());
     await serveStdio(() => createServer(workspace));

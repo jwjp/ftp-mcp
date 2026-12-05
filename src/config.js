@@ -21,7 +21,7 @@ export function loadConfig(env = process.env) {
   if (!root.startsWith('/') || root.includes('\\') || /[\x00-\x1f\x7f]/u.test(root)) throw new UserError('REMOTE_ROOT must be an absolute POSIX path.');
   for (const part of root.split('/').filter(Boolean)) relativePath(part);
   if (!fs.statSync(local, { throwIfNoEntry: false })?.isDirectory()) throw new UserError('LOCAL_ROOT must exist and be a directory.');
-  const localRoot = fs.realpathSync(local);
+  const localRoot = fs.realpathSync.native(local);
 
   const defaultPort = protocol === 'sftp' ? 22 : protocol === 'ftps-implicit' ? 990 : 21;
   const port = Number(get('REMOTE_PORT', 'FTP_PORT') || defaultPort);
@@ -37,7 +37,7 @@ export function loadConfig(env = process.env) {
     if (env.SFTP_PRIVATE_KEY_FILE) {
       sftpPrivateKeyFile = path.resolve(env.SFTP_PRIVATE_KEY_FILE);
       if (!fs.statSync(sftpPrivateKeyFile, { throwIfNoEntry: false })?.isFile()) throw new UserError('SFTP_PRIVATE_KEY_FILE must be an existing file.');
-      sftpPrivateKeyFile = fs.realpathSync(sftpPrivateKeyFile);
+      sftpPrivateKeyFile = fs.realpathSync.native(sftpPrivateKeyFile);
       if (withinRoot(localRoot, sftpPrivateKeyFile)) throw new UserError('Keep SFTP_PRIVATE_KEY_FILE outside LOCAL_ROOT.');
     }
     if (!password && !sftpPrivateKeyFile) throw new UserError('Set REMOTE_PASSWORD or SFTP_PRIVATE_KEY_FILE for SFTP.');
