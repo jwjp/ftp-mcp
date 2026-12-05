@@ -334,3 +334,14 @@ test('list pages through allowed entries in name order', async t => {
   assert.equal(last.nextCursor, null);
   assert.deepEqual(await workspace.list('', expected.at(-1)), { entries: [], truncated: false, nextCursor: null });
 });
+
+test('an acknowledged download of identical content reports unchanged and leaves no temporary file', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const data = Buffer.alloc(200 * 1024, 3);
+  await fs.writeFile(path.join(root, 'same.bin'), data);
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 * 1024 }, () => fakeClient(new Map([['same.bin', data]])));
+  const result = await workspace.download('same.bin', hash(data));
+  assert.deepEqual(result, { path: 'same.bin', status: 'unchanged', sha256: hash(data), bytes: data.length });
+  assert.deepEqual(await fs.readdir(root), ['same.bin']);
+});

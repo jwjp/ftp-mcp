@@ -18,6 +18,14 @@ async function closeQuietly(client) {
   catch { /* The operation result is more useful than a close error. */ }
 }
 
+// FileHandle.write() may write fewer bytes than asked; finish the chunk.
+async function writeAll(handle, chunk) {
+  for (let offset = 0; offset < chunk.length;) {
+    const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset);
+    offset += bytesWritten;
+  }
+}
+
 export class FtpWorkspace {
   #clientQueue = Promise.resolve();
   #idle = null;
@@ -163,7 +171,7 @@ export class FtpWorkspace {
         bytes += chunk.length;
         if (bytes > limit) return callback(new UserError('Remote file exceeds REMOTE_MAX_FILE_BYTES.'));
         hash.update(chunk);
-        if (destination) destination.writeFile(chunk).then(() => callback(), callback);
+        if (destination) writeAll(destination, chunk).then(() => callback(), callback);
         else callback();
       }
     });
@@ -240,26 +248,32 @@ export class FtpWorkspace {
       await localPath(this.config.localRoot, relative, this.config.extra);
       const temp = path.join(path.dirname(local.file), `.mcp-download-${randomUUID()}.tmp`);
       const handle = await fs.open(temp, 'wx', 0o600);
-      let committed = false;
+      let unchanged;
       try {
         let remote;
         try { remote = await this.#readRemote(client, relative, entry, handle); }
         finally { await handle.close(); }
         const latest = await this.localFile(relative);
-        if (latest.sha256 === remote.sha256) return { path: relative, status: 'unchanged', ...remote };
-        if (latest.sha256 !== local.sha256) {
-          throw new UserError('Local file changed during download; retry after reviewing it.');
+        if (latest.sha256 === remote.sha256) {
+          unchanged = { path: relative, status: 'unchanged', ...remote };
+        } else {
+          if (latest.sha256 !== local.sha256) {
+            throw new UserError('Local file changed during download; retry after reviewing it.');
+          }
+          if (latest.mode !== undefined && process.platform !== 'win32') await fs.chmod(temp, latest.mode);
+          await fs.rename(temp, local.file);
+          return { path: relative, status: 'downloaded', ...remote };
         }
-        if (latest.mode !== undefined && process.platform !== 'win32') await fs.chmod(temp, latest.mode);
-        await fs.rename(temp, local.file);
-        committed = true;
-        return { path: relative, status: 'downloaded', ...remote };
-      } finally {
-        if (!committed) {
-          try { await fs.rm(temp, { force: true }); }
-          catch { throw new UserError(`Temporary local file may remain at ${path.basename(temp)}.`); }
-        }
+      } catch (error) {
+        try { await fs.rm(temp, { force: true }); }
+        catch { throw new UserError(`Download failed and temporary local file may remain at ${path.basename(temp)}.`); }
+        throw error;
       }
+      // The local file already matches. A leftover copy does not change that
+      // result, so report it instead of failing the call.
+      try { await fs.rm(temp, { force: true }); }
+      catch { return { ...unchanged, warning: `Temporary local file may remain at ${path.basename(temp)}; remove it manually.` }; }
+      return unchanged;
     }));
   }
 
