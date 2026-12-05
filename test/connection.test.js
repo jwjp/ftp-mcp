@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { FileType } from 'basic-ftp';
 import { loadConfig } from '../src/config.js';
-import { FtpTransport } from '../src/transports.js';
+import { FtpTransport, PING_TIMEOUT_MS, SftpTransport } from '../src/transports.js';
 import { FtpWorkspace } from '../src/workspace.js';
 
 // A fake transport that counts connections and records overlapping use.
@@ -141,4 +141,39 @@ test('FTP ping rejects a closed client and sends NOOP otherwise', async () => {
   client.closed = true;
   await assert.rejects(transport.ping(), /closed/);
   assert.deepEqual(sent, ['NOOP']);
+});
+
+test('a keepalive check that gets no answer gives up after PING_TIMEOUT_MS', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let ftpClosed = 0;
+  const ftp = new FtpTransport({}, { closed: false, send() { return new Promise(() => {}); }, close() { ftpClosed++; } });
+  const ftpPing = ftp.ping();
+  t.mock.timers.tick(PING_TIMEOUT_MS - 1);
+  assert.equal(ftpClosed, 0);
+  t.mock.timers.tick(1);
+  await assert.rejects(ftpPing, /keepalive check timed out/);
+  assert.equal(ftpClosed, 1, 'the silent connection is closed');
+
+  let sftpDestroyed = 0;
+  const sftp = new SftpTransport({ sftpTimeoutMs: 30_000 }, {
+    client: { destroy() { sftpDestroyed++; } },
+    async exists() { return 'd'; },
+    cwd() { return new Promise(() => {}); }
+  });
+  await sftp.cd('/project');
+  const sftpPing = sftp.ping();
+  t.mock.timers.tick(PING_TIMEOUT_MS);
+  await assert.rejects(sftpPing, new RegExp(`keepalive check timed out after ${PING_TIMEOUT_MS} ms`));
+  assert.equal(sftpDestroyed, 1);
+
+  // A shorter SFTP_TIMEOUT_MS still wins.
+  const quick = new SftpTransport({ sftpTimeoutMs: 1_000 }, {
+    client: { destroy() {} },
+    async exists() { return 'd'; },
+    cwd() { return new Promise(() => {}); }
+  });
+  await quick.cd('/project');
+  const quickPing = quick.ping();
+  t.mock.timers.tick(1_000);
+  await assert.rejects(quickPing, /timed out after 1000 ms/);
 });

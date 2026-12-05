@@ -9,6 +9,10 @@ import SftpClient from 'ssh2-sftp-client';
 import { DEFAULT_SFTP_TIMEOUT_MS } from './config.js';
 import { UserError } from './paths.js';
 
+// How long a reused idle connection may take to answer a keepalive check
+// before it is closed and replaced.
+export const PING_TIMEOUT_MS = 5_000;
+
 export class FtpTransport {
   constructor(config, client = new FtpClient(30_000)) {
     this.config = config;
@@ -24,7 +28,17 @@ export class FtpTransport {
   async cd(root) { await this.client.cd(root); }
   async ping() {
     if (this.client.closed) throw new Error('FTP connection is closed.');
-    await this.client.send('NOOP');
+    // A connection dropped silently by a firewall or NAT would otherwise wait
+    // for basic-ftp's 30 s timeout before the caller gets a new connection.
+    let timer;
+    const expired = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        this.client.close();
+        reject(new Error('FTP keepalive check timed out.'));
+      }, PING_TIMEOUT_MS);
+    });
+    try { await Promise.race([this.client.send('NOOP'), expired]); }
+    finally { clearTimeout(timer); }
   }
   async list(relative) { return this.client.list(relative); }
   async downloadTo(local, relative) { await this.client.downloadTo(local, relative); }
@@ -80,9 +94,9 @@ export class SftpTransport {
   // The timeout measures inactivity. A transfer passes `progress` a callback
   // to call for each chunk, so a large file that keeps moving is not cut off
   // while a stalled request still is.
-  async #run(operation, action) {
+  async #run(operation, action, limitMs = Infinity) {
     if (this.#timeoutError) throw this.#timeoutError;
-    const timeoutMs = this.config.sftpTimeoutMs ?? DEFAULT_SFTP_TIMEOUT_MS;
+    const timeoutMs = Math.min(this.config.sftpTimeoutMs ?? DEFAULT_SFTP_TIMEOUT_MS, limitMs);
     let timer;
     let settled = false;
     let expire;
@@ -123,7 +137,8 @@ export class SftpTransport {
     if (await this.#run('root check', () => this.client.exists(root)) !== 'd') throw new UserError('Remote root is not a directory.');
     this.root = root;
   }
-  async ping() { await this.#run('keepalive check', () => this.client.cwd()); }
+  // A short limit lets a silently dropped connection be replaced quickly.
+  async ping() { await this.#run('keepalive check', () => this.client.cwd(), PING_TIMEOUT_MS); }
   remote(relative) {
     if (!this.root) throw new Error('SFTP root is not set.');
     return path.posix.join(this.root, relative);
