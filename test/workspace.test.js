@@ -59,8 +59,23 @@ test('rejects a short name that resolves to an excluded local directory', { skip
   await fs.mkdir(path.join(root, 'node_modules'));
   await fs.writeFile(path.join(root, 'node_modules', 'x.js'), 'secret');
   const { execFileSync } = await import('node:child_process');
-  const short = execFileSync('cmd', ['/d', '/c', `for %I in ("${path.join(root, 'node_modules')}") do @echo %~snxI`], { encoding: 'utf8' }).trim();
-  if (!short.includes('~')) return t.skip('8.3 short names are disabled on this volume');
+  const dir = path.join(root, 'node_modules');
+  // Pass the command line verbatim: Node would escape the quotes as \", which
+  // cmd does not understand.
+  const shortName = () => execFileSync('cmd', ['/d', '/s', '/c', `"for %I in ("${dir}") do @echo %~snxI"`], { encoding: 'utf8', windowsVerbatimArguments: true }).trim();
+  let short = shortName();
+  let assignment = 'not attempted';
+  if (!short.includes('~')) {
+    // Volumes often create no short names. An administrator can assign one.
+    try { assignment = execFileSync('fsutil', ['file', 'setshortname', dir, 'NODEMO~1'], { encoding: 'utf8', stdio: 'pipe' }).trim() || 'succeeded'; }
+    catch (error) { assignment = `${error.stdout ?? ''}${error.stderr ?? ''}`.trim() || error.message; }
+    short = shortName();
+  }
+  if (!short.includes('~')) {
+    // CI runs elevated, so a skip there would hide lost coverage.
+    assert.notEqual(process.env.FTP_MCP_REQUIRE_SHORT_NAMES, '1', `No 8.3 short name could be created for ${dir} (lookup: ${short}; fsutil: ${assignment}).`);
+    return t.skip('8.3 short names are unavailable on this volume');
+  }
   assert.equal(safePath(`${short}/x.js`), `${short}/x.js`);
   await assert.rejects(localPath(root, `${short}/x.js`), /excluded/);
   await assert.rejects(localPath(root, `${short}/new.js`), /excluded/);
