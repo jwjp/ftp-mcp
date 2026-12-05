@@ -362,3 +362,65 @@ test('an acknowledged download of identical content reports unchanged and leaves
   assert.deepEqual(result, { path: 'same.bin', status: 'unchanged', sha256: hash(data), bytes: data.length });
   assert.deepEqual(await fs.readdir(root), ['same.bin']);
 });
+
+test('upload reads the remote file only to verify the stage and to recheck before the rename', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'a.php'), 'new content');
+  await fs.writeFile(path.join(root, 'b.php'), 'brand new');
+  const files = new Map([['a.php', Buffer.from('old')]]);
+  const fake = fakeClient(files);
+  const reads = [];
+  const download = fake.downloadTo;
+  fake.downloadTo = (target, name) => { reads.push(name.startsWith('.mcp-upload-') ? 'stage' : name); return download(target, name); };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  for (const [name, expected] of [['a.php', ['stage', 'a.php']], ['b.php', ['stage']]]) {
+    const preview = await workspace.previewUpload(name);
+    reads.length = 0;
+    const result = await workspace.upload(name, preview.uploadToken);
+    assert.deepEqual(reads, expected);
+    assert.deepEqual(result, { path: name, status: 'uploaded', sha256: preview.localSha256, bytes: preview.localBytes });
+    assert.equal(files.get(name).toString(), (await fs.readFile(path.join(root, name))).toString());
+  }
+});
+
+test('upload stops before sending bytes when the remote size changed, and rechecks same-size changes', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'a.php'), 'new');
+  const files = new Map([['a.php', Buffer.from('old')]]);
+  const fake = fakeClient(files);
+  let sent = 0;
+  const uploadFrom = fake.uploadFrom;
+  fake.uploadFrom = (source, name) => { sent++; return uploadFrom(source, name); };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+
+  for (const change of [() => files.set('a.php', Buffer.from('longer')), () => files.delete('a.php')]) {
+    files.set('a.php', Buffer.from('old'));
+    const preview = await workspace.previewUpload('a.php');
+    change();
+    await assert.rejects(workspace.upload('a.php', preview.uploadToken), /Remote file changed since the preview/);
+    assert.equal(sent, 0);
+  }
+
+  files.set('a.php', Buffer.from('old'));
+  const preview = await workspace.previewUpload('a.php');
+  files.set('a.php', Buffer.from('OLD'));
+  await assert.rejects(workspace.upload('a.php', preview.uploadToken), /Remote file changed during upload/);
+  assert.equal(sent, 1);
+  assert.deepEqual([...files.keys()], ['a.php']);
+  assert.equal(files.get('a.php').toString(), 'OLD');
+});
+
+test('upload verification rejects a renamed file of the wrong size', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'a.php'), 'new');
+  const files = new Map();
+  const fake = fakeClient(files);
+  const rename = fake.rename;
+  fake.rename = async (from, to) => { await rename(from, to); files.set(to, Buffer.from('truncated?')); };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  const preview = await workspace.previewUpload('a.php');
+  await assert.rejects(workspace.upload('a.php', preview.uploadToken), /Upload verification failed/);
+});
