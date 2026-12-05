@@ -341,8 +341,9 @@ export class FtpWorkspace {
       }
       let backup;
       let stagedFile;
+      let permissionWarning;
       try {
-        ({ backup, stagedFile } = await this.#stageAndRename(client, relative, preview));
+        ({ backup, stagedFile, permissionWarning } = await this.#stageAndRename(client, relative, preview));
       } catch (error) {
         // Nothing was renamed into place, so the new directories hold no file
         // of this upload. Remove them so the remote tree is as it was.
@@ -358,11 +359,12 @@ export class FtpWorkspace {
       if (uploaded?.type !== FileType.File || (Number.isSafeInteger(uploaded.size) && uploaded.size !== stagedFile.bytes)) {
         throw new UserError(`Upload verification failed; inspect the remote file before retrying.${recovery}`);
       }
-      let warning;
+      const warnings = permissionWarning ? [permissionWarning] : [];
       if (backup) {
         try { await client.remove(backup); }
-        catch { warning = `Upload succeeded, but the previous version remains at ${backup}; remove it manually.`; }
+        catch { warnings.push(`Upload succeeded, but the previous version remains at ${backup}; remove it manually.`); }
       }
+      const warning = warnings.join(' ');
       return {
         path: relative, status: 'uploaded', ...stagedFile,
         ...(created.length ? { createdDirectories: created } : {}),
@@ -382,6 +384,17 @@ export class FtpWorkspace {
       }
     }
     return error;
+  }
+
+  // A replacement is a new file, so it would get the server's default
+  // permissions. Give the staged file the target's permission bits before the
+  // rename, so a private file such as a 0600 configuration stays private.
+  async #copyMode(client, relative, staged) {
+    const mode = await client.mode(relative);
+    if (mode === null || mode === await client.mode(staged)) return null;
+    try { await client.chmod(staged, mode); }
+    catch { return `Upload succeeded, but the server refused to keep the previous permissions (${mode.toString(8).padStart(3, '0')}); check ${relative}.`; }
+    return null;
   }
 
   async #stageAndRename(client, relative, preview) {
@@ -409,8 +422,9 @@ export class FtpWorkspace {
       if (latestLocal.sha256 !== preview.localSha256) throw new UserError('Local file changed during upload.');
       const latestRemote = await this.readRemote(client, relative);
       if ((latestRemote?.sha256 ?? null) !== preview.remoteSha256) throw new UserError('Remote file changed during upload.');
+      const permissionWarning = latestRemote ? await this.#copyMode(client, relative, staged) : null;
       const backup = await client.rename(staged, relative, latestRemote !== null);
-      return { backup, stagedFile };
+      return { backup, stagedFile, permissionWarning };
     } catch (error) {
       try {
         if (await this.entry(client, staged)) await client.remove(staged);
