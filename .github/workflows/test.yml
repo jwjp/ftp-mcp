@@ -22,7 +22,19 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      # New files get no 8.3 short names on hosted runners by default. Enable
+      # them on the temp volume so the short-name exclusion test really runs.
+      - name: Enable 8.3 short names on the temp volume
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $drive = Split-Path ([IO.Path]::GetTempPath()) -Qualifier
+          fsutil 8dot3name set 2
+          fsutil 8dot3name set $drive 0
+          fsutil 8dot3name query $drive
       - run: npm test
+        env:
+          FTP_MCP_REQUIRE_SHORT_NAMES: ${{ runner.os == 'Windows' && '1' || '' }}
       - run: npm audit --omit=dev --audit-level=moderate
         if: runner.os == 'Linux'
       - uses: actions/setup-python@v7

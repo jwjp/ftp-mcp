@@ -60,7 +60,11 @@ test('rejects a short name that resolves to an excluded local directory', { skip
   await fs.writeFile(path.join(root, 'node_modules', 'x.js'), 'secret');
   const { execFileSync } = await import('node:child_process');
   const short = execFileSync('cmd', ['/d', '/c', `for %I in ("${path.join(root, 'node_modules')}") do @echo %~snxI`], { encoding: 'utf8' }).trim();
-  if (!short.includes('~')) return t.skip('8.3 short names are disabled on this volume');
+  if (!short.includes('~')) {
+    // CI enables short names first, so a skip there would hide lost coverage.
+    assert.notEqual(process.env.FTP_MCP_REQUIRE_SHORT_NAMES, '1', `No 8.3 short name was created for ${root}.`);
+    return t.skip('8.3 short names are disabled on this volume');
+  }
   assert.equal(safePath(`${short}/x.js`), `${short}/x.js`);
   await assert.rejects(localPath(root, `${short}/x.js`), /excluded/);
   await assert.rejects(localPath(root, `${short}/new.js`), /excluded/);
