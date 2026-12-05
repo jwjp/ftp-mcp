@@ -3,6 +3,10 @@ import path from 'node:path';
 import { relativePath, UserError, withinRoot } from './paths.js';
 
 export function loadConfig(env = process.env) {
+  // MCP clients often substitute an unset variable reference such as
+  // "${MY_REMOTE_HOST}" with an empty string. Treat empty values as unset so
+  // they fall back to legacy names and defaults instead of overriding them.
+  env = Object.fromEntries(Object.entries(env).filter(([, value]) => value !== ''));
   const get = (name, legacy) => env[name] ?? env[legacy];
   const legacyProtocol = env.FTP_SECURE === 'false' ? 'ftp' : env.FTP_SECURE === 'implicit' ? 'ftps-implicit' : 'ftps';
   const protocol = env.REMOTE_PROTOCOL ?? legacyProtocol;

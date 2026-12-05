@@ -255,6 +255,19 @@ test('configuration requires an existing local root and validates FTP mode', asy
   assert.equal(loadConfig({ ...env, FTP_HOST: '::1' }).host, '::1');
 });
 
+test('configuration treats empty values as unset', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // An MCP client leaves "" behind for an unset ${VAR} reference.
+  const env = { FTP_HOST: 'example.com', FTP_USER: 'u', FTP_PASS: 'p', FTP_REMOTE_ROOT: '/project', FTP_LOCAL_ROOT: root, FTP_SECURE: 'false' };
+  const blank = loadConfig({ ...env, REMOTE_HOST: '', REMOTE_PASSWORD: '', REMOTE_PORT: '', REMOTE_PROTOCOL: '' });
+  assert.equal(blank.host, 'example.com');
+  assert.equal(blank.password, 'p');
+  assert.equal(blank.port, 21);
+  assert.equal(blank.protocol, 'ftp');
+  assert.throws(() => loadConfig({ ...env, FTP_HOST: '', REMOTE_HOST: '' }), /Missing REMOTE_HOST/);
+});
+
 test('excludes credential stores and agent configuration', () => {
   for (const bad of ['.ssh/id_ed25519', 'home/.netrc', '.git-credentials', 'admin/.htpasswd', '.claude/settings.json', 'sub/.codex/config.toml', '.CLAUDE/settings.local.json']) {
     assert.throws(() => safePath(bad), /excluded/);
