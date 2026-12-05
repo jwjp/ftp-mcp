@@ -2,6 +2,7 @@
   "name": "@jwjp/ftp-mcp",
   "version": "0.6.0",
   "description": "A guarded FTP/SFTP MCP server for local AI coding workflows",
+  "mcpName": "io.github.jwjp/ftp-mcp",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jwjp/ftp-mcp.git"

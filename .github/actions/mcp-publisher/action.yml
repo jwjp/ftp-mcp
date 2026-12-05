@@ -1,0 +1,31 @@
+name: Install mcp-publisher
+description: Download the MCP Registry publisher CLI, verify its Sigstore signature, and put it on PATH.
+inputs:
+  version:
+    description: Release tag of modelcontextprotocol/registry. Bump it deliberately.
+    default: v1.8.1
+runs:
+  using: composite
+  steps:
+    - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+    - name: Download and verify mcp-publisher
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        os=$(uname -s | tr '[:upper:]' '[:lower:]')
+        arch=$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
+        archive="mcp-publisher_${os}_${arch}.tar.gz"
+        base="https://github.com/modelcontextprotocol/registry/releases/download/${VERSION}"
+        dir="$RUNNER_TEMP/mcp-publisher"
+        mkdir -p "$dir"
+        curl -fsSL -o "$dir/$archive" "$base/$archive"
+        curl -fsSL -o "$dir/$archive.sigstore.json" "$base/$archive.sigstore.json"
+        # Only a binary built by the registry's own release workflow is used.
+        cosign verify-blob "$dir/$archive" \
+          --bundle "$dir/$archive.sigstore.json" \
+          --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${VERSION}" \
+          --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+        tar xzf "$dir/$archive" -C "$dir" mcp-publisher
+        rm "$dir/$archive" "$dir/$archive.sigstore.json"
+        echo "$dir" >> "$GITHUB_PATH"

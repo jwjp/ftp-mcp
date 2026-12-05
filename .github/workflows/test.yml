@@ -37,6 +37,11 @@ jobs:
           FTP_MCP_REQUIRE_SHORT_NAMES: ${{ runner.os == 'Windows' && '1' || '' }}
       - run: npm audit --omit=dev --audit-level=moderate
         if: runner.os == 'Linux'
+      # Catch an invalid server.json here, not when a release publishes it.
+      - uses: ./.github/actions/mcp-publisher
+        if: runner.os == 'Linux'
+      - run: mcp-publisher validate
+        if: runner.os == 'Linux'
       - name: Verify the npm package
         uses: ./.github/actions/package-smoke
         timeout-minutes: 5

@@ -1,0 +1,36 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.jwjp/ftp-mcp",
+  "title": "FTP/SFTP workspace",
+  "description": "Guarded FTP, FTPS, and SFTP transfers for AI coding: list, download, preview, and verified upload",
+  "repository": {
+    "url": "https://github.com/jwjp/ftp-mcp",
+    "source": "github"
+  },
+  "version": "0.6.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@jwjp/ftp-mcp",
+      "version": "0.6.0",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        { "name": "REMOTE_PROTOCOL", "description": "Transfer protocol", "isRequired": true, "choices": ["sftp", "ftps", "ftps-implicit", "ftp"] },
+        { "name": "REMOTE_HOST", "description": "Remote server hostname, without a URL scheme", "isRequired": true },
+        { "name": "REMOTE_USER", "description": "Remote username", "isRequired": true },
+        { "name": "REMOTE_PASSWORD", "description": "FTP/FTPS password, or SFTP password when not using a private key", "isSecret": true },
+        { "name": "REMOTE_ROOT", "description": "Absolute remote project directory, for example /site", "isRequired": true },
+        { "name": "LOCAL_ROOT", "description": "Existing absolute local project directory", "isRequired": true, "format": "filepath" },
+        { "name": "REMOTE_PORT", "description": "Port; defaults to 21 (FTP/FTPS), 22 (SFTP), or 990 (implicit FTPS)", "format": "number" },
+        { "name": "SFTP_HOST_KEY_SHA256", "description": "Required for SFTP: trusted SSH host key fingerprint, SHA256:..." },
+        { "name": "SFTP_PRIVATE_KEY_FILE", "description": "SFTP private key file outside LOCAL_ROOT, instead of a password", "format": "filepath" },
+        { "name": "SFTP_PASSPHRASE", "description": "Passphrase for an encrypted SFTP private key", "isSecret": true },
+        { "name": "SFTP_TIMEOUT_MS", "description": "SFTP inactivity timeout in milliseconds (default 30000)", "format": "number" },
+        { "name": "REMOTE_EXCLUDE", "description": "Comma-separated extra names or relative paths to exclude" },
+        { "name": "REMOTE_MAX_FILE_BYTES", "description": "Per-file size limit in bytes (default 10 MiB, maximum 100 MiB)", "format": "number" },
+        { "name": "REMOTE_IDLE_TIMEOUT_MS", "description": "How long an unused connection stays open, in milliseconds (default 30000; 0 disables reuse)", "format": "number" }
+      ]
+    }
+  ]
+}
