@@ -13,6 +13,13 @@ export class FtpWorkspace {
     this.config = config;
     this.clientFactory = clientFactory;
     this.previews = new Map();
+    this.pendingWrite = Promise.resolve();
+  }
+
+  #withWrite(action) {
+    const operation = this.pendingWrite.then(action);
+    this.pendingWrite = operation.catch(() => {});
+    return operation;
   }
 
   async withClient(action) {
@@ -89,12 +96,12 @@ export class FtpWorkspace {
     if (stat.size > this.config.maxBytes) throw new UserError('Local file exceeds REMOTE_MAX_FILE_BYTES.');
     const data = await fs.readFile(file);
     if (data.length > this.config.maxBytes) throw new UserError('Local file exceeds REMOTE_MAX_FILE_BYTES.');
-    return { file, data };
+    return { file, data, mode: stat.mode & 0o777 };
   }
 
   async download(relative, expectedLocalSha256) {
     relative = safePath(relative, this.config.extra);
-    return this.withClient(async client => {
+    return this.#withWrite(() => this.withClient(async client => {
       const remote = await this.readRemote(client, relative);
       if (!remote) throw new UserError('Remote file does not exist.');
       const local = await this.localFile(relative);
@@ -106,19 +113,24 @@ export class FtpWorkspace {
       }
       await fs.mkdir(path.dirname(local.file), { recursive: true });
       await localPath(this.config.localRoot, relative, this.config.extra);
-      const temp = `${local.file}.${randomUUID()}.tmp`;
+      const temp = path.join(path.dirname(local.file), `.mcp-download-${randomUUID()}.tmp`);
+      const handle = await fs.open(temp, 'wx', 0o600);
       try {
-        await fs.writeFile(temp, remote, { flag: 'wx' });
+        try { await handle.writeFile(remote); }
+        finally { await handle.close(); }
         const latest = await this.localFile(relative);
         if ((latest.data === null ? null : sha256(latest.data)) !== localSha256) {
           throw new UserError('Local file changed during download; retry after reviewing it.');
         }
+        if (latest.mode !== undefined && process.platform !== 'win32') await fs.chmod(temp, latest.mode);
         await fs.rename(temp, local.file);
-      } finally {
-        await fs.rm(temp, { force: true });
+      } catch (error) {
+        try { await fs.rm(temp, { force: true }); }
+        catch { throw new UserError(`Download failed and temporary local file may remain at ${path.basename(temp)}.`); }
+        throw error;
       }
       return { path: relative, status: 'downloaded', sha256: remoteSha256, bytes: remote.length };
-    });
+    }));
   }
 
   async previewUpload(relative) {
@@ -141,6 +153,10 @@ export class FtpWorkspace {
 
   async upload(relative, token) {
     relative = safePath(relative, this.config.extra);
+    return this.#withWrite(() => this.#commitUpload(relative, token));
+  }
+
+  async #commitUpload(relative, token) {
     const preview = this.previews.get(token);
     if (!preview || preview.relative !== relative || preview.expires < Date.now()) throw new UserError('Run remote_preview_upload again; its token is missing or expired.');
     this.previews.delete(token);
@@ -151,11 +167,8 @@ export class FtpWorkspace {
       if ((remote === null ? null : sha256(remote)) !== preview.remoteSha256) throw new UserError('Remote file changed since the preview.');
       const parent = path.posix.dirname(relative);
       const staged = path.posix.join(parent === '.' ? '' : parent, `.mcp-upload-${randomUUID()}.tmp`);
-      let committed = false;
-      let stageAttempted = false;
-      let warning = null;
+      let backup = null;
       try {
-        stageAttempted = true;
         await client.uploadFrom(local.data, staged);
         const stagedData = await this.readRemote(client, staged);
         if (!stagedData || sha256(stagedData) !== preview.localSha256) throw new UserError('Staged upload verification failed.');
@@ -163,20 +176,26 @@ export class FtpWorkspace {
         if (!latestLocal.data || sha256(latestLocal.data) !== preview.localSha256) throw new UserError('Local file changed during upload.');
         const latestRemote = await this.readRemote(client, relative);
         if ((latestRemote === null ? null : sha256(latestRemote)) !== preview.remoteSha256) throw new UserError('Remote file changed during upload.');
-        warning = await client.rename(staged, relative, latestRemote !== null);
-        committed = true;
-      } finally {
-        if (!committed && stageAttempted) {
-          try {
-            if (await this.entry(client, staged)) await client.remove(staged);
-          }
-          catch { throw new UserError(`Upload failed and temporary remote file may remain at ${staged}.`); }
+        backup = await client.rename(staged, relative, latestRemote !== null);
+      } catch (error) {
+        try {
+          if (await this.entry(client, staged)) await client.remove(staged);
+        } catch {
+          const reason = error instanceof UserError ? error.message : 'Upload failed.';
+          throw new UserError(`${reason} Temporary remote file may remain at ${staged}.`);
         }
+        throw error;
       }
+      const recovery = backup ? ` The previous version remains at ${backup}.` : '';
       let uploaded;
       try { uploaded = await this.readRemote(client, relative); }
-      catch { throw new UserError('Upload rename completed, but verification failed; inspect the remote file before retrying.'); }
-      if (!uploaded || sha256(uploaded) !== preview.localSha256) throw new UserError('Upload verification failed; inspect the remote file before retrying.');
+      catch { throw new UserError(`Upload rename completed, but verification failed; inspect the remote file before retrying.${recovery}`); }
+      if (!uploaded || sha256(uploaded) !== preview.localSha256) throw new UserError(`Upload verification failed; inspect the remote file before retrying.${recovery}`);
+      let warning;
+      if (backup) {
+        try { await client.remove(backup); }
+        catch { warning = `Upload succeeded, but the previous version remains at ${backup}; remove it manually.`; }
+      }
       return { path: relative, status: 'uploaded', sha256: preview.localSha256, bytes: local.data.length, ...(warning ? { warning } : {}) };
     });
   }

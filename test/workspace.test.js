@@ -8,6 +8,7 @@ import test from 'node:test';
 import { FileType } from 'basic-ftp';
 import { loadConfig } from '../src/config.js';
 import { localPath, safePath } from '../src/paths.js';
+import { FtpTransport } from '../src/transports.js';
 import { FtpWorkspace } from '../src/workspace.js';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
@@ -81,10 +82,18 @@ test('downloads selectively and rejects overwriting an unacknowledged local chan
   const workspace = new FtpWorkspace({ host: 'example', port: 21, user: 'u', password: 'p', secure: true, remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files));
   assert.deepEqual((await workspace.list()).map(item => item.name), ['src']);
   assert.equal((await workspace.download('src/a.php')).status, 'downloaded');
+  if (process.platform !== 'win32') {
+    const file = path.join(root, 'src', 'a.php');
+    assert.equal((await fs.stat(file)).mode & 0o077, 0);
+    await fs.chmod(file, 0o640);
+  }
   await fs.writeFile(path.join(root, 'src', 'a.php'), 'local edit');
   await assert.rejects(workspace.download('src/a.php'), /Local file differs/);
   assert.equal((await workspace.download('src/a.php', hash('local edit'))).status, 'downloaded');
   assert.equal(await fs.readFile(path.join(root, 'src', 'a.php'), 'utf8'), 'remote');
+  if (process.platform !== 'win32') {
+    assert.equal((await fs.stat(path.join(root, 'src', 'a.php'))).mode & 0o777, 0o640);
+  }
 });
 
 test('upload requires preview and detects local or remote changes', async t => {
@@ -132,6 +141,56 @@ test('failed staged replacement leaves original remote bytes intact and cleans t
   assert.deepEqual([...files.keys()], ['a.php']);
 });
 
+test('concurrent uploads cannot commit two previews of the same remote version', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'a.php'), 'new');
+  const files = new Map([['a.php', Buffer.from('old')]]);
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files));
+  const first = await workspace.previewUpload('a.php');
+  const second = await workspace.previewUpload('a.php');
+  const [uploaded, rejected] = await Promise.allSettled([
+    workspace.upload('a.php', first.uploadToken),
+    workspace.upload('a.php', second.uploadToken)
+  ]);
+  assert.equal(uploaded.value?.status, 'uploaded');
+  assert.match(rejected.reason?.message, /Remote file changed/);
+});
+
+test('FTP backup is kept until final verification and excluded from transfers', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'a.php'), 'new');
+  for (const outcome of ['verification failure', 'cleanup failure', 'success']) {
+    const files = new Map([['a.php', Buffer.from('old')]]);
+    const fake = fakeClient(files);
+    const rename = fake.rename;
+    const transport = new FtpTransport({}, {
+      async rename(from, to) {
+        await rename(from, to);
+        if (to === 'a.php' && outcome === 'verification failure') files.set(to, Buffer.from('unexpected'));
+      }
+    });
+    fake.rename = transport.rename.bind(transport);
+    if (outcome === 'cleanup failure') fake.remove = async () => { throw new Error('cleanup failed'); };
+    const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+    const preview = await workspace.previewUpload('a.php');
+    const upload = workspace.upload('a.php', preview.uploadToken);
+    if (outcome === 'verification failure') await assert.rejects(upload, /previous version remains at \.mcp-backup-/);
+    else if (outcome === 'cleanup failure') assert.match((await upload).warning, /previous version remains at \.mcp-backup-/);
+    else assert.equal((await upload).warning, undefined);
+
+    const backup = [...files.keys()].find(name => name.startsWith('.mcp-backup-'));
+    if (outcome === 'success') {
+      assert.equal(backup, undefined);
+    } else {
+      assert.equal(files.get(backup)?.toString(), 'old');
+      assert.deepEqual((await workspace.list()).map(entry => entry.name), ['a.php']);
+      await assert.rejects(workspace.download(backup), /excluded/);
+    }
+  }
+});
+
 test('configuration requires an existing local root and validates FTP mode', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -142,4 +201,5 @@ test('configuration requires an existing local root and validates FTP mode', asy
   assert.equal(loadConfig({ ...env, FTP_SECURE: 'implicit' }).port, 990);
   assert.equal(loadConfig({ ...env, FTP_SECURE: 'implicit', FTP_PORT: '2121' }).port, 2121);
   assert.throws(() => loadConfig({ ...env, FTP_REMOTE_ROOT: '/../secret' }));
+  assert.throws(() => loadConfig({ ...env, FTP_PASS: 'line\nbreak' }), /unsupported by FTP/);
 });

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { Client as FtpClient, FileType } from 'basic-ftp';
@@ -12,9 +13,10 @@ export class FtpTransport {
     this.client = client;
   }
   async access() {
+    const { host, port, user, password, secure } = this.config;
     await this.client.access({
-      host: this.config.host, port: this.config.port, user: this.config.user,
-      password: this.config.password, secure: this.config.secure
+      host, port, user, password, secure,
+      secureOptions: secure ? { rejectUnauthorized: true, ...(isIP(host) ? {} : { servername: host }) } : undefined
     });
   }
   async cd(root) { await this.client.cd(root); }
@@ -38,9 +40,7 @@ export class FtpTransport {
       catch { throw new UserError(`Upload replacement failed; original may remain at ${backup}.`); }
       throw error;
     }
-    try { await this.client.remove(backup); }
-    catch { return `Upload succeeded, but the previous version remains at ${backup}; remove it manually.`; }
-    return null;
+    return backup;
   }
   async remove(relative) { await this.client.remove(relative); }
   async close() { this.client.close(); }
@@ -84,8 +84,19 @@ export class SftpTransport {
   async downloadTo(local, relative) { await this.client.get(this.remote(relative), local); }
   async uploadFrom(data, relative) { await this.client.put(data, this.remote(relative)); }
   async rename(from, to, replace) {
-    if (replace) await this.client.posixRename(this.remote(from), this.remote(to));
-    else await this.client.rename(this.remote(from), this.remote(to));
+    const source = this.remote(from);
+    const target = this.remote(to);
+    if (replace) {
+      try { await this.client.posixRename(source, target); }
+      catch (error) {
+        if (error?.code === 8 || error?.message === 'Server does not support this extended request') {
+          throw new UserError('SFTP server lacks posix-rename@openssh.com support required to replace an existing file.');
+        }
+        throw error;
+      }
+    } else {
+      await this.client.rename(source, target);
+    }
     return null;
   }
   async remove(relative) { await this.client.delete(this.remote(relative), true); }

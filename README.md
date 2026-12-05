@@ -40,7 +40,7 @@ Set the following variables in the environment that launches the MCP server. Kee
 | `LOCAL_ROOT` | Existing absolute local project directory |
 | `REMOTE_PORT` | Optional; defaults to 21 for FTP/explicit FTPS, 22 for SFTP, 990 for implicit FTPS |
 | `SFTP_HOST_KEY_SHA256` | Required for SFTP; trusted SSH host key fingerprint in `SHA256:...` format |
-| `SFTP_PRIVATE_KEY_FILE` | Optional SFTP private key file path; use instead of a password |
+| `SFTP_PRIVATE_KEY_FILE` | Optional SFTP private key file path outside `LOCAL_ROOT`; use instead of a password |
 | `SFTP_PASSPHRASE` | Optional passphrase for an encrypted SFTP private key |
 | `REMOTE_EXCLUDE` | Optional comma-separated additional names or relative paths, such as `uploads,logs,cache` |
 | `REMOTE_MAX_FILE_BYTES` | Optional per-file limit; default 10 MiB, maximum 100 MiB |
@@ -115,13 +115,17 @@ Replace the script path and set the required variables locally before starting C
 4. `remote_preview_upload({"path":"src/example.php"})`. Review the path and both hashes. It returns an `uploadToken` when content differs.
 5. `remote_upload({"path":"src/example.php","uploadToken":"..."})` within ten minutes. A changed local or remote file invalidates the preview.
 
-Upload tokens are single-use and held only in the MCP process. Restarting it requires a fresh preview. Uploads first write and verify a temporary remote file, then rename it into place. For FTP replacement, the old file is briefly moved to a backup name because some servers refuse to rename over an existing file. If the final rename fails, the server attempts to restore the old file. For SFTP replacement, the server must support the `posix-rename@openssh.com` extension. The tool verifies remote bytes after the rename. A crash, lost connection, or server failure can still leave a temporary or backup file, and FTP replacement has a brief interval when the target name is absent. A replacement may also change file permissions. Use a separate deployment or backup process when interruption cannot be tolerated.
+Upload tokens are single-use and held only in the MCP process. Restarting it requires a fresh preview. Uploads first write and verify a temporary remote file, then rename it into place. For FTP replacement, the old file is moved to a backup name because some servers refuse to rename over an existing file. If the final rename fails, the server attempts to restore the old file. The server keeps the FTP backup until it verifies the final file and reports the backup location if verification or cleanup fails. For SFTP replacement, the server must support the `posix-rename@openssh.com` extension.
+
+Each MCP process runs one upload or download at a time. Other MCP processes, editors, and remote writers can still change files between verification and rename. FTP replacement has a brief interval when the target name is absent. A remote replacement can change permissions, and an interruption can leave a temporary or backup file. Use a separate deployment or backup process when interruption cannot be tolerated.
 
 ## Boundaries
 
 - Paths stay beneath fixed local and remote roots. Parent traversal, absolute paths, control characters, excluded entries, and discovered symlinks are rejected. Colons and trailing dots are rejected everywhere, and reserved device names such as `NUL` or `con.php` on Windows, so Windows aliases (`.env::$DATA`, `.mcp.json.`) cannot reach an excluded file. Existing local paths are also checked under their resolved name, which catches 8.3 short names such as `NODE_M~1`.
 - Each read and upload is limited by `REMOTE_MAX_FILE_BYTES`. Reads stop when the limit is exceeded, even if the server reports an incorrect size. A transfer may still buffer up to the configured limit in memory.
 - Remote symlink detection depends on the server listing and cannot prevent a server-side path change between validation and transfer.
+- The MCP tools exclude their reserved temporary and backup names. Configure access to these files separately if the remote directory is served over HTTP.
+- On Unix-like systems, new downloads are created with owner-only permissions, and replacing an existing file preserves its read, write, and execute permission bits.
 - No remote credentials or project files are stored in this repository. Reads and previews use memory. Downloads create a temporary file beside the local target before renaming it; uploads create a temporary file beside the remote target and may briefly create a backup on FTP replacement. Cleanup is attempted after failure, but a connection loss can prevent it.
 
 ## Development

@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
-import { fileURLToPath } from 'node:url';
-import path from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
 import * as z from 'zod/v4';
 import { loadConfig } from './config.js';
 import { UserError } from './paths.js';
@@ -46,7 +45,7 @@ export function createServer(workspace) {
   return server;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync.native(import.meta.filename) === realpathSync.native(process.argv[1])) {
   try {
     const workspace = new FtpWorkspace(loadConfig());
     await serveStdio(() => createServer(workspace));

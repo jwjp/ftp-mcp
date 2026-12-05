@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 const DEFAULT_EXCLUDES = ['.git', '.env', '.mcp.json', 'node_modules', 'vendor'];
+const TRANSFER_TEMP = /^\.mcp-(?:upload|backup|download)-[0-9a-f-]{36}\.tmp$/iu;
 
 // Windows device names refer to devices, not files, with or without an extension.
 const WINDOWS_DEVICE = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(\.|$)/iu;
@@ -31,7 +32,7 @@ export function relativePath(value, { allowRoot = false, platform = process.plat
 export function excluded(value, extra = []) {
   const lower = value.toLowerCase();
   const parts = lower.split('/');
-  if (parts.some(part => part === '.env' || part.startsWith('.env.'))) return true;
+  if (parts.some(part => part.startsWith('.env.') || TRANSFER_TEMP.test(part))) return true;
   return [...DEFAULT_EXCLUDES, ...extra].some(item => {
     const rule = item.toLowerCase();
     return rule.includes('/') ? lower === rule || lower.startsWith(`${rule}/`) : parts.includes(rule);
@@ -44,7 +45,13 @@ export function safePath(value, extra = [], options = {}) {
   return relative;
 }
 
+export function withinRoot(root, file) {
+  const relative = path.relative(root, file);
+  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
 export async function localPath(root, relative, extra = []) {
+  relative = safePath(relative, extra);
   const base = await fs.realpath(root);
   const parts = relative.split('/');
   let current = base;
@@ -58,12 +65,11 @@ export async function localPath(root, relative, extra = []) {
     if (stat?.isSymbolicLink()) throw new UserError('Local symlink paths are not allowed.');
     if (stat) existing = current;
   }
-  if (!current.startsWith(base + path.sep)) throw new UserError('Path escapes the local root.');
   // The file system may map a different spelling, such as a Windows 8.3 short
   // name (NODE_M~1), to an excluded entry. Check the name it actually uses.
   if (existing !== base) {
     const real = await fs.realpath(existing);
-    if (!real.startsWith(base + path.sep)) throw new UserError('Path escapes the local root.');
+    if (!withinRoot(base, real)) throw new UserError('Path escapes the local root.');
     if (excluded(path.relative(base, real).split(path.sep).join('/'), extra)) {
       throw new UserError('This path is excluded by the workspace policy.');
     }

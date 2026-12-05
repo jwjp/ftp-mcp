@@ -26,9 +26,13 @@ test('SFTP configuration selects port 22 and requires a pinned host key', async 
   assert.equal(config.sftpHostKeySha256, fingerprint);
   assert.throws(() => loadConfig({ ...env, SFTP_HOST_KEY_SHA256: '' }), /host key/i);
   assert.throws(() => loadConfig({ ...env, REMOTE_PASSWORD: '' }), /REMOTE_PASSWORD|PRIVATE_KEY/i);
-  const key = path.join(local, 'id_ed25519');
+  const keyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-key-'));
+  t.after(() => fs.rm(keyDir, { recursive: true, force: true }));
+  const key = path.join(keyDir, 'id_ed25519');
   await fs.writeFile(key, 'private key fixture');
-  assert.equal(loadConfig({ ...env, REMOTE_PASSWORD: '', SFTP_PRIVATE_KEY_FILE: key }).sftpPrivateKeyFile, key);
+  assert.equal(loadConfig({ ...env, REMOTE_PASSWORD: '', SFTP_PRIVATE_KEY_FILE: key }).sftpPrivateKeyFile, await fs.realpath(key));
+  await fs.copyFile(key, path.join(local, 'id_ed25519'));
+  assert.throws(() => loadConfig({ ...env, SFTP_PRIVATE_KEY_FILE: path.join(local, 'id_ed25519') }), /outside LOCAL_ROOT/);
 });
 
 test('SFTP transport verifies host key and supports single-file workflow', async t => {
@@ -66,6 +70,13 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   await assert.rejects(workspace.download('link'), /symlink/i);
   assert.equal((await workspace.download('src/a.php')).status, 'downloaded');
   await fs.writeFile(path.join(local, 'src', 'a.php'), 'new');
+  const rename = fake.posixRename;
+  fake.posixRename = async () => { throw new Error('Server does not support this extended request'); };
+  const unsupported = await workspace.previewUpload('src/a.php');
+  await assert.rejects(workspace.upload('src/a.php', unsupported.uploadToken), /posix-rename@openssh\.com/);
+  assert.deepEqual([...files.keys()], ['/project/src/a.php']);
+  assert.equal(files.get('/project/src/a.php').toString(), 'old');
+  fake.posixRename = rename;
   const preview = await workspace.previewUpload('src/a.php');
   assert.ok(preview.uploadToken);
   assert.equal((await workspace.upload('src/a.php', preview.uploadToken)).status, 'uploaded');

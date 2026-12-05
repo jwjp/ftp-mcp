@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { relativePath, UserError } from './paths.js';
+import { relativePath, UserError, withinRoot } from './paths.js';
 
 export function loadConfig(env = process.env) {
   const get = (name, legacy) => env[name] ?? env[legacy];
@@ -20,8 +20,8 @@ export function loadConfig(env = process.env) {
   if (/[\x00-\x1f\x7f]/u.test(host) || /[\x00-\x1f\x7f]/u.test(user)) throw new UserError('Invalid remote host or user.');
   if (!root.startsWith('/') || root.includes('\\') || /[\x00-\x1f\x7f]/u.test(root)) throw new UserError('REMOTE_ROOT must be an absolute POSIX path.');
   for (const part of root.split('/').filter(Boolean)) relativePath(part);
-  const localRoot = path.resolve(local);
-  if (!fs.statSync(localRoot, { throwIfNoEntry: false })?.isDirectory()) throw new UserError('LOCAL_ROOT must exist and be a directory.');
+  if (!fs.statSync(local, { throwIfNoEntry: false })?.isDirectory()) throw new UserError('LOCAL_ROOT must exist and be a directory.');
+  const localRoot = fs.realpathSync.native(local);
 
   const defaultPort = protocol === 'sftp' ? 22 : protocol === 'ftps-implicit' ? 990 : 21;
   const port = Number(get('REMOTE_PORT', 'FTP_PORT') || defaultPort);
@@ -37,6 +37,8 @@ export function loadConfig(env = process.env) {
     if (env.SFTP_PRIVATE_KEY_FILE) {
       sftpPrivateKeyFile = path.resolve(env.SFTP_PRIVATE_KEY_FILE);
       if (!fs.statSync(sftpPrivateKeyFile, { throwIfNoEntry: false })?.isFile()) throw new UserError('SFTP_PRIVATE_KEY_FILE must be an existing file.');
+      sftpPrivateKeyFile = fs.realpathSync.native(sftpPrivateKeyFile);
+      if (withinRoot(localRoot, sftpPrivateKeyFile)) throw new UserError('Keep SFTP_PRIVATE_KEY_FILE outside LOCAL_ROOT.');
     }
     if (!password && !sftpPrivateKeyFile) throw new UserError('Set REMOTE_PASSWORD or SFTP_PRIVATE_KEY_FILE for SFTP.');
     const fingerprint = env.SFTP_HOST_KEY_SHA256?.replace(/^SHA256:/u, '').replace(/=$/u, '');
@@ -44,6 +46,8 @@ export function loadConfig(env = process.env) {
     sftpHostKeySha256 = fingerprint;
   } else if (!password) {
     throw new UserError('Missing REMOTE_PASSWORD.');
+  } else if (/[\r\n\x00]/u.test(password)) {
+    throw new UserError('REMOTE_PASSWORD contains a character unsupported by FTP.');
   }
 
   return {
