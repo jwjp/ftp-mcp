@@ -119,7 +119,7 @@ Upload tokens are single-use and held only in the MCP process. Restarting it req
 
 ## Boundaries
 
-- Paths stay beneath fixed local and remote roots. Parent traversal, absolute paths, control characters, excluded entries, and discovered symlinks are rejected.
+- Paths stay beneath fixed local and remote roots. Parent traversal, absolute paths, control characters, excluded entries, and discovered symlinks are rejected. Colons and trailing dots are rejected everywhere, and reserved device names such as `NUL` or `con.php` on Windows, so Windows aliases (`.env::$DATA`, `.mcp.json.`) cannot reach an excluded file. Existing local paths are also checked under their resolved name, which catches 8.3 short names such as `NODE_M~1`.
 - Each read and upload is limited by `REMOTE_MAX_FILE_BYTES`. Reads stop when the limit is exceeded, even if the server reports an incorrect size. A transfer may still buffer up to the configured limit in memory.
 - Remote symlink detection depends on the server listing and cannot prevent a server-side path change between validation and transfer.
 - No remote credentials or project files are stored in this repository. Reads and previews use memory. Downloads create a temporary file beside the local target before renaming it; uploads create a temporary file beside the remote target and may briefly create a backup on FTP replacement. Cleanup is attempted after failure, but a connection loss can prevent it.

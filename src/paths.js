@@ -3,9 +3,12 @@ import path from 'node:path';
 
 const DEFAULT_EXCLUDES = ['.git', '.env', '.mcp.json', 'node_modules', 'vendor'];
 
+// Windows device names refer to devices, not files, with or without an extension.
+const WINDOWS_DEVICE = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(\.|$)/iu;
+
 export class UserError extends Error {}
 
-export function relativePath(value, { allowRoot = false } = {}) {
+export function relativePath(value, { allowRoot = false, platform = process.platform } = {}) {
   if (allowRoot && (value === '' || value === '.')) return '';
   if (typeof value !== 'string' || !value || value.startsWith('/') || value.includes('\\') || /[\x00-\x1f\x7f]/u.test(value)) {
     throw new UserError('Use a relative POSIX path without control characters.');
@@ -13,6 +16,14 @@ export function relativePath(value, { allowRoot = false } = {}) {
   const parts = value.split('/');
   if (parts.some(part => !part || part === '.' || part === '..' || part.trim() !== part)) {
     throw new UserError('Path contains an empty, dot, parent, or padded component.');
+  }
+  // Windows resolves "name::$DATA" (alternate data streams) and "name." or
+  // "name " to "name", which would slip past the exclusion list.
+  if (parts.some(part => part.includes(':') || part.endsWith('.'))) {
+    throw new UserError('Path contains a colon or a trailing dot.');
+  }
+  if (platform === 'win32' && parts.some(part => WINDOWS_DEVICE.test(part))) {
+    throw new UserError('Path contains a reserved Windows device name.');
   }
   return value;
 }
@@ -33,10 +44,11 @@ export function safePath(value, extra = [], options = {}) {
   return relative;
 }
 
-export async function localPath(root, relative) {
+export async function localPath(root, relative, extra = []) {
   const base = await fs.realpath(root);
   const parts = relative.split('/');
   let current = base;
+  let existing = base;
   for (const part of parts) {
     current = path.join(current, part);
     const stat = await fs.lstat(current).catch(error => {
@@ -44,7 +56,17 @@ export async function localPath(root, relative) {
       throw error;
     });
     if (stat?.isSymbolicLink()) throw new UserError('Local symlink paths are not allowed.');
+    if (stat) existing = current;
   }
   if (!current.startsWith(base + path.sep)) throw new UserError('Path escapes the local root.');
+  // The file system may map a different spelling, such as a Windows 8.3 short
+  // name (NODE_M~1), to an excluded entry. Check the name it actually uses.
+  if (existing !== base) {
+    const real = await fs.realpath(existing);
+    if (!real.startsWith(base + path.sep)) throw new UserError('Path escapes the local root.');
+    if (excluded(path.relative(base, real).split(path.sep).join('/'), extra)) {
+      throw new UserError('This path is excluded by the workspace policy.');
+    }
+  }
   return current;
 }

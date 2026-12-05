@@ -41,6 +41,30 @@ test('rejects traversal, control characters, and excluded paths', () => {
   assert.equal(safePath('src/Controller.php'), 'src/Controller.php');
 });
 
+test('rejects Windows aliases of excluded paths', () => {
+  for (const bad of ['.env::$DATA', '.mcp.json::$DATA', 'src/a.php:stream', '.mcp.json.', 'node_modules./x', 'src/a.php.']) {
+    assert.throws(() => safePath(bad), /colon|trailing dot/);
+  }
+  for (const bad of ['NUL', 'con.php', 'src/COM1.txt', 'lpt9', 'AUX.tar.gz']) {
+    assert.throws(() => safePath(bad, [], { platform: 'win32' }), /device/);
+    assert.equal(safePath(bad, [], { platform: 'linux' }), bad);
+  }
+  assert.equal(safePath('src/console.php', [], { platform: 'win32' }), 'src/console.php');
+});
+
+test('rejects a short name that resolves to an excluded local directory', { skip: process.platform !== 'win32' }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'node_modules'));
+  await fs.writeFile(path.join(root, 'node_modules', 'x.js'), 'secret');
+  const { execFileSync } = await import('node:child_process');
+  const short = execFileSync('cmd', ['/d', '/c', `for %I in ("${path.join(root, 'node_modules')}") do @echo %~snxI`], { encoding: 'utf8' }).trim();
+  if (!short.includes('~')) return t.skip('8.3 short names are disabled on this volume');
+  assert.equal(safePath(`${short}/x.js`), `${short}/x.js`);
+  await assert.rejects(localPath(root, `${short}/x.js`), /excluded/);
+  await assert.rejects(localPath(root, `${short}/new.js`), /excluded/);
+});
+
 test('rejects local symlink escape', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

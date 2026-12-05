@@ -79,7 +79,7 @@ export class FtpWorkspace {
   }
 
   async localFile(relative) {
-    const file = await localPath(this.config.localRoot, relative);
+    const file = await localPath(this.config.localRoot, relative, this.config.extra);
     const stat = await fs.stat(file).catch(error => {
       if (error.code === 'ENOENT') return null;
       throw error;
@@ -105,7 +105,7 @@ export class FtpWorkspace {
         throw new UserError(`Local file differs. Its SHA-256 is ${localSha256}; supply expectedLocalSha256 to replace it.`);
       }
       await fs.mkdir(path.dirname(local.file), { recursive: true });
-      await localPath(this.config.localRoot, relative);
+      await localPath(this.config.localRoot, relative, this.config.extra);
       const temp = `${local.file}.${randomUUID()}.tmp`;
       try {
         await fs.writeFile(temp, remote, { flag: 'wx' });
