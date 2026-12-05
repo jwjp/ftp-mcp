@@ -24,6 +24,11 @@ test('SFTP configuration selects port 22 and requires a pinned host key', async 
   assert.equal(config.port, 22);
   assert.equal(config.protocol, 'sftp');
   assert.equal(config.sftpHostKeySha256, fingerprint);
+  assert.equal(config.sftpTimeoutMs, 30_000);
+  assert.equal(loadConfig({ ...env, SFTP_TIMEOUT_MS: '1500' }).sftpTimeoutMs, 1500);
+  for (const timeout of ['0', '-1', '1.5', '2147483648', 'invalid']) {
+    assert.throws(() => loadConfig({ ...env, SFTP_TIMEOUT_MS: timeout }), /SFTP_TIMEOUT_MS/);
+  }
   assert.throws(() => loadConfig({ ...env, SFTP_HOST_KEY_SHA256: '' }), /host key/i);
   assert.throws(() => loadConfig({ ...env, REMOTE_PASSWORD: '' }), /REMOTE_PASSWORD|PRIVATE_KEY/i);
   const keyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-key-'));
@@ -33,6 +38,22 @@ test('SFTP configuration selects port 22 and requires a pinned host key', async 
   assert.equal(loadConfig({ ...env, REMOTE_PASSWORD: '', SFTP_PRIVATE_KEY_FILE: key }).sftpPrivateKeyFile, await fs.realpath(key));
   await fs.copyFile(key, path.join(local, 'id_ed25519'));
   assert.throws(() => loadConfig({ ...env, SFTP_PRIVATE_KEY_FILE: path.join(local, 'id_ed25519') }), /outside LOCAL_ROOT/);
+});
+
+test('SFTP rename timeout closes the connection and reports the uncertain result', async () => {
+  let destroyed = 0;
+  const transport = new SftpTransport({ sftpTimeoutMs: 25 }, {
+    client: { destroy() { destroyed++; } },
+    async exists() { return 'd'; },
+    posixRename() { return new Promise(() => {}); },
+    list() { assert.fail('a timed-out connection must not be reused'); },
+    end() { assert.fail('a timed-out connection has already been destroyed'); }
+  });
+  await transport.cd('/project');
+  await assert.rejects(transport.rename('stage', 'target', true), /SFTP rename timed out.*Inspect target.*may have completed/);
+  await assert.rejects(transport.list('.'), /SFTP rename timed out/);
+  await transport.close();
+  assert.equal(destroyed, 1);
 });
 
 test('SFTP transport verifies host key and supports single-file workflow', async t => {
