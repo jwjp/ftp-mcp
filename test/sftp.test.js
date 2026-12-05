@@ -81,31 +81,34 @@ function collector() {
   return { sink, data: () => Buffer.concat(chunks) };
 }
 
-test('SFTP transfers time out on inactivity, not on total duration', async () => {
+test('SFTP transfers time out on inactivity, not on total duration', async t => {
+  const clock = t.mock.timers;
+  clock.enable({ apis: ['setTimeout'] });
   let destroyed = 0;
   const stored = new Map();
-  const slow = Array.from({ length: 6 }, (_, i) => Buffer.alloc(10, i));
+  const chunks = Array.from({ length: 6 }, (_, i) => Buffer.alloc(10, i));
+  function* pacedChunks() {
+    for (const chunk of chunks) {
+      clock.tick(25);
+      yield chunk;
+    }
+  }
   const transport = new SftpTransport({ sftpTimeoutMs: 60 }, {
     client: { destroy() { destroyed++; } },
     async exists() { return 'd'; },
-    get(remote, target) { return trickle(target, slow, 25); },
-    async put(source, remote) {
-      const chunks = [];
-      for await (const chunk of source) {
-        await sleep(25);
-        chunks.push(chunk);
-      }
-      stored.set(remote, Buffer.concat(chunks));
-    }
+    async get(_remote, target) {
+      for (const chunk of pacedChunks()) target.write(chunk);
+      target.end();
+    },
+    async put(source, remote) { stored.set(remote, Buffer.concat(await source.toArray())); }
   });
   await transport.cd('/project');
-  // Both transfers take about 150 ms, well over the 60 ms timeout, but keep moving.
+  // Each transfer advances 150 ms with progress every 25 ms.
   const { sink, data } = collector();
   await transport.downloadTo(sink, 'slow.bin');
-  assert.deepEqual(data(), Buffer.concat(slow));
-  const upload = Array.from({ length: 6 }, () => Buffer.alloc(64 * 1024, 7));
-  await transport.uploadFrom(Readable.from(upload), 'up.bin');
-  assert.deepEqual(stored.get('/project/up.bin'), Buffer.concat(upload));
+  assert.deepEqual(data(), Buffer.concat(chunks));
+  await transport.uploadFrom(Readable.from(pacedChunks()), 'up.bin');
+  assert.deepEqual(stored.get('/project/up.bin'), Buffer.concat(chunks));
   assert.equal(destroyed, 0);
 
   for (const stalled of [
@@ -120,7 +123,9 @@ test('SFTP transfers time out on inactivity, not on total duration', async () =>
     });
     await stuck.cd('/project');
     const transfer = stalled.get ? stuck.downloadTo(collector().sink, 'x') : stuck.uploadFrom(Readable.from([Buffer.from('x')]), 'x');
-    await assert.rejects(transfer, /SFTP (download|upload) timed out after 60 ms without progress/);
+    const rejection = assert.rejects(transfer, /SFTP (download|upload) timed out after 60 ms without progress/);
+    clock.tick(60);
+    await rejection;
     assert.equal(closed, 1);
   }
 });
