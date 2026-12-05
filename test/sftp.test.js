@@ -244,3 +244,15 @@ test('SFTP directory creation fails on an existing directory and removal is not 
   await transport.rmdir('a');
   assert.deepEqual(calls, [['mkdir', '/project/a'], ['mkdir', '/project/a'], ['rmdir', '/project/a', false]]);
 });
+
+test('SFTP host key and login failures say what to check', async () => {
+  const failing = error => new SftpTransport({ host: 'example.com', sftpHostKeySha256: fingerprint }, { async connect() { throw error; } });
+  await assert.rejects(failing(new Error('getConnection: Host denied (verification failed)')).access(), {
+    message: /host key does not match SFTP_HOST_KEY_SHA256/
+  });
+  await assert.rejects(failing(Object.assign(new Error('getConnection: All configured authentication methods failed'), { level: 'client-authentication' })).access(), {
+    message: /^SFTP login failed\. Check REMOTE_USER/
+  });
+  const refused = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+  await assert.rejects(failing(refused).access(), error => error === refused);
+});

@@ -13,6 +13,31 @@ import { UserError } from './paths.js';
 // before it is closed and replaced.
 export const PING_TIMEOUT_MS = 5_000;
 
+// Node.js TLS verification failures, such as DEPTH_ZERO_SELF_SIGNED_CERT,
+// CERT_HAS_EXPIRED, or ERR_TLS_CERT_ALTNAME_INVALID.
+const TLS_TRUST_ERROR = /CERT|SELF_SIGNED|UNABLE_TO_(GET|VERIFY)/u;
+
+// Connection failures the user can fix get a message that says how. Other
+// errors keep their generic handling, which shows only a code.
+function ftpAccessError(error) {
+  if (error?.code === 530) return new UserError('FTP login failed (530). Check REMOTE_USER and REMOTE_PASSWORD.', { cause: error });
+  if (typeof error?.code === 'string' && TLS_TRUST_ERROR.test(error.code)) {
+    return new UserError(`The FTPS server's certificate could not be verified (${error.code}). If it is signed by a private CA, point NODE_EXTRA_CA_CERTS at that CA, or run Node.js with --use-system-ca. Certificate checks cannot be turned off.`, { cause: error });
+  }
+  return error;
+}
+
+function sftpAccessError(error) {
+  const message = String(error?.message ?? '');
+  if (message.includes('Host denied')) {
+    return new UserError("The SFTP server's host key does not match SFTP_HOST_KEY_SHA256. Confirm the fingerprint through your hosting provider before changing it; a mismatch can mean the connection is being intercepted.", { cause: error });
+  }
+  if (error?.level === 'client-authentication' || message.includes('authentication methods failed')) {
+    return new UserError('SFTP login failed. Check REMOTE_USER and REMOTE_PASSWORD, or SFTP_PRIVATE_KEY_FILE and SFTP_PASSPHRASE.', { cause: error });
+  }
+  return error;
+}
+
 export class FtpTransport {
   constructor(config, client = new FtpClient(30_000)) {
     this.config = config;
@@ -20,10 +45,14 @@ export class FtpTransport {
   }
   async access() {
     const { host, port, user, password, secure } = this.config;
-    await this.client.access({
-      host, port, user, password, secure,
-      secureOptions: secure ? { rejectUnauthorized: true, ...(isIP(host) ? {} : { servername: host }) } : undefined
-    });
+    try {
+      await this.client.access({
+        host, port, user, password, secure,
+        secureOptions: secure ? { rejectUnauthorized: true, ...(isIP(host) ? {} : { servername: host }) } : undefined
+      });
+    } catch (error) {
+      throw ftpAccessError(error);
+    }
   }
   async cd(root) { await this.client.cd(root); }
   async ping() {
@@ -146,7 +175,8 @@ export class SftpTransport {
       config.privateKey = await fs.readFile(this.config.sftpPrivateKeyFile);
       if (this.config.sftpPassphrase) config.passphrase = this.config.sftpPassphrase;
     }
-    await this.#run('connection', () => this.client.connect(config));
+    try { await this.#run('connection', () => this.client.connect(config)); }
+    catch (error) { throw sftpAccessError(error); }
   }
   async cd(root) {
     if (await this.#run('root check', () => this.client.exists(root)) !== 'd') throw new UserError('Remote root is not a directory.');
