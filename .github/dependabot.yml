@@ -1,0 +1,24 @@
+# Weekly update PRs for npm dependencies and the GitHub Actions used by the
+# workflows and the local package-smoke action. Each PR runs the test workflow,
+# which main's ruleset requires before merging.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      # Patch and minor updates arrive as one PR; major versions stay separate.
+      npm-minor:
+        patterns: ["*"]
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/package-smoke
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
