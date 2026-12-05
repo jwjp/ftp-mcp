@@ -615,3 +615,27 @@ test('delete reports a file that is still present afterwards', async t => {
   const preview = await workspace.previewDelete('a.txt');
   await assert.rejects(workspace.delete('a.txt', preview.deleteToken), /still present after the delete/);
 });
+
+test('each operation lists a parent directory at most once, except to recheck the target', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'a', 'b', 'c', 'd'), { recursive: true });
+  await fs.writeFile(path.join(root, 'a', 'b', 'c', 'd', 'page.php'), 'new');
+  const files = new Map([['a/b/c/d/page.php', Buffer.from('old')]]);
+  const fake = fakeClient(files);
+  const lists = [];
+  const list = fake.list;
+  fake.list = dir => { lists.push(dir); return list(dir); };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  const preview = await workspace.previewUpload('a/b/c/d/page.php');
+  assert.deepEqual(lists, ['.', 'a', 'a/b', 'a/b/c', 'a/b/c/d']);
+  lists.length = 0;
+  await workspace.upload('a/b/c/d/page.php', preview.uploadToken);
+  // Ancestors once; the target's directory for each check of the target and
+  // the staged file (before sending, staged hash, pre-rename hash, after rename).
+  assert.deepEqual(lists, ['.', 'a', 'a/b', 'a/b/c', 'a/b/c/d', 'a/b/c/d', 'a/b/c/d', 'a/b/c/d']);
+  // The next operation checks the parents again.
+  lists.length = 0;
+  await workspace.list('a/b');
+  assert.deepEqual(lists, ['.', 'a', 'a/b']);
+});
