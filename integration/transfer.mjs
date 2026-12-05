@@ -40,8 +40,17 @@ if (protocol !== 'ftp') {
   await withClient(invalidTrust, async call => {
     const result = await call('remote_list', {});
     assert.equal(result.isError, true, 'invalid server identity must be rejected');
+    assert.match(result.content[0].text, protocol === 'sftp' ? /host key does not match SFTP_HOST_KEY_SHA256/ : /certificate could not be verified \(DEPTH_ZERO_SELF_SIGNED_CERT\)/);
   });
 }
+
+// A wrong password names the settings to check, not just an error code.
+await withClient(protocol === 'sftp' ? { SFTP_PRIVATE_KEY_FILE: '', REMOTE_PASSWORD: 'wrong' } : { REMOTE_PASSWORD: 'wrong', ...(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}) }, async call => {
+  const result = await call('remote_list', {});
+  assert.equal(result.isError, true, 'a wrong password must be rejected');
+  assert.match(result.content[0].text, protocol === 'sftp' ? /^SFTP login failed\. Check REMOTE_USER/ : /^FTP login failed \(530\)\. Check REMOTE_USER and REMOTE_PASSWORD\.$/);
+  assert.doesNotMatch(result.content[0].text, /wrong/);
+});
 
 if (protocol === 'sftp') {
   await withClient({ SFTP_TIMEOUT_MS: '2000' }, async call => {

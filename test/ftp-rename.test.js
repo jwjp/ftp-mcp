@@ -94,3 +94,16 @@ test('FTP permissions come from a Unix listing and change with SITE CHMOD', asyn
   await transport.chmod('src/.stage', 0o600);
   assert.deepEqual(commands, ['LIST src', 'LIST src', 'SITE CHMOD 600 src/.stage']);
 });
+
+test('FTP login and certificate failures say what to check', async () => {
+  const failing = error => new FtpTransport({ host: 'example.com', secure: true }, { async access() { throw error; } });
+  await assert.rejects(failing(Object.assign(new Error('530 Login incorrect.'), { code: 530 })).access(), {
+    name: 'Error', message: 'FTP login failed (530). Check REMOTE_USER and REMOTE_PASSWORD.'
+  });
+  for (const code of ['DEPTH_ZERO_SELF_SIGNED_CERT', 'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE']) {
+    await assert.rejects(failing(Object.assign(new Error('tls'), { code })).access(), { message: `The FTPS server's certificate could not be verified (${code}). If it is signed by a private CA, point NODE_EXTRA_CA_CERTS at that CA, or run Node.js with --use-system-ca. Certificate checks cannot be turned off.` });
+  }
+  // Anything else keeps its generic handling.
+  const refused = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+  await assert.rejects(failing(refused).access(), error => error === refused);
+});
