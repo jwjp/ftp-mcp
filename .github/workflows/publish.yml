@@ -36,4 +36,11 @@ jobs:
           fi
       - run: npm ci
       - run: npm test
-      - run: npm publish
+      - name: Verify the npm package
+        id: package
+        uses: ./.github/actions/package-smoke
+        timeout-minutes: 5
+      - name: Publish the verified tarball
+        env:
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: npm publish "$ARCHIVE"
