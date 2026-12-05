@@ -99,4 +99,18 @@ await withClient(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}, async call => {
   assert.equal(upload.sha256, hash(replacement));
   assert.equal(upload.bytes, replacement.length);
   assert.equal(upload.warning, undefined);
+  assert.equal(upload.createdDirectories, undefined);
+
+  // A file in directories that do not exist remotely yet.
+  const fresh = 'new/deep/fresh.txt';
+  await fs.mkdir(path.join(localRoot, 'new', 'deep'), { recursive: true });
+  await fs.writeFile(path.join(localRoot, fresh), 'in a new directory');
+  const freshPreview = await invoke('remote_preview_upload', { path: fresh });
+  assert.deepEqual(freshPreview.createDirectories, ['new', 'new/deep']);
+  assert.equal(freshPreview.remoteSha256, null);
+  assert.deepEqual((await invoke('remote_list', {})).entries.map(entry => entry.name).sort(), ['inventory', name]);
+  const freshUpload = await invoke('remote_upload', { path: fresh, uploadToken: freshPreview.uploadToken });
+  assert.equal(freshUpload.status, 'uploaded');
+  assert.deepEqual(freshUpload.createdDirectories, ['new', 'new/deep']);
+  assert.deepEqual((await invoke('remote_list', { path: 'new/deep' })).entries.map(entry => entry.name), ['fresh.txt']);
 });

@@ -146,12 +146,33 @@ class SftpFiles(ssh.SFTPServerInterface):
         handle.readfile = handle.writefile = os.fdopen(descriptor, "wb" if flags & os.O_WRONLY else "rb")
         return handle
 
+    def rename(self, old, new):
+        # SFTP v3 rename refuses an existing target.
+        if self.file(new).exists():
+            return ssh.SFTP_FAILURE
+        os.rename(self.file(old), self.file(new))
+        return ssh.SFTP_OK
+
     def posix_rename(self, old, new):
         os.replace(self.file(old), self.file(new))
         return ssh.SFTP_OK
 
     def remove(self, name):
         self.file(name).unlink()
+        return ssh.SFTP_OK
+
+    def mkdir(self, name, attr):
+        try:
+            self.file(name).mkdir()
+        except OSError as error:
+            return ssh.SFTPServer.convert_errno(error.errno)
+        return ssh.SFTP_OK
+
+    def rmdir(self, name):
+        try:
+            self.file(name).rmdir()
+        except OSError as error:
+            return ssh.SFTPServer.convert_errno(error.errno)
         return ssh.SFTP_OK
 
 
@@ -211,8 +232,10 @@ def run(protocol, cli=""):
                 timeout=45,
             )
             assert target.read_bytes() == original[:65536] + bytes(range(255, -1, -1)) * 768
-            assert sorted(item.name for item in remote.iterdir()) == ["inventory", "target.txt"]
-    print(f"{protocol}: verified transfer and clean replacement", flush=True)
+            assert sorted(item.name for item in remote.iterdir()) == ["inventory", "new", "target.txt"]
+            assert [item.name for item in (remote / "new").iterdir()] == ["deep"]
+            assert (remote / "new" / "deep" / "fresh.txt").read_bytes() == b"in a new directory"
+    print(f"{protocol}: verified transfer, clean replacement, and new directories", flush=True)
 
 
 def main():

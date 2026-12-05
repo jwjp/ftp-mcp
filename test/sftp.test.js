@@ -214,3 +214,25 @@ test('SFTP transport reads a private key file without exposing it in results', a
   await transport.access();
   await transport.close();
 });
+
+test('SFTP directory creation fails on an existing directory and removal is not recursive', async () => {
+  const dirs = new Set(['/project']);
+  const calls = [];
+  const transport = new SftpTransport({}, {
+    async exists(target) { return dirs.has(target) ? 'd' : false; },
+    sftp: {
+      mkdir(target, callback) {
+        calls.push(['mkdir', target]);
+        if (dirs.has(target)) return callback(new Error('Failure'));
+        dirs.add(target);
+        callback();
+      }
+    },
+    async rmdir(target, recursive) { calls.push(['rmdir', target, recursive]); dirs.delete(target); }
+  });
+  await transport.cd('/project');
+  await transport.mkdir('a');
+  await assert.rejects(transport.mkdir('a'), /Failure/);
+  await transport.rmdir('a');
+  assert.deepEqual(calls, [['mkdir', '/project/a'], ['mkdir', '/project/a'], ['rmdir', '/project/a', false]]);
+});

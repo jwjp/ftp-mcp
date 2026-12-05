@@ -134,6 +134,20 @@ export class FtpWorkspace {
     }
   }
 
+  // The parent directories of a file that do not exist yet, outermost first.
+  // An existing parent must be a real directory.
+  async #missingDirectories(client, relative) {
+    const parts = relative.split('/').slice(0, -1);
+    for (let i = 0; i < parts.length; i++) {
+      const parent = parts.slice(0, i).join('/') || '.';
+      const found = (await client.list(parent)).find(item => item.name === parts[i]);
+      if (!found) return parts.slice(i).map((_, j) => parts.slice(0, i + j + 1).join('/'));
+      if (found.type === FileType.SymbolicLink) throw new UserError('Remote symlink paths are not allowed.');
+      if (found.type !== FileType.Directory) throw new UserError('Remote parent is not a directory.');
+    }
+    return [];
+  }
+
   async list(relative = '', cursor = '') {
     relative = safePath(relative, this.config.extra, { allowRoot: true });
     return this.withClient(async client => {
@@ -282,16 +296,19 @@ export class FtpWorkspace {
     const local = await this.localFile(relative);
     if (local.sha256 === null) throw new UserError('Local file does not exist.');
     return this.withClient(async client => {
-      const remote = await this.readRemote(client, relative);
+      // A file in a new remote directory has no remote version yet. The
+      // directories are created only by the approved upload.
+      const createDirectories = await this.#missingDirectories(client, relative);
+      const remote = createDirectories.length ? null : await this.readRemote(client, relative);
       const localSha256 = local.sha256;
       const remoteSha256 = remote?.sha256 ?? null;
       const changed = localSha256 !== remoteSha256;
       const token = changed ? randomUUID() : null;
       if (token) {
         if (this.previews.size >= 100) this.previews.delete(this.previews.keys().next().value);
-        this.previews.set(token, { relative, localSha256, remoteSha256, remoteBytes: remote?.bytes ?? null, expires: Date.now() + 10 * 60_000 });
+        this.previews.set(token, { relative, localSha256, remoteSha256, remoteBytes: remote?.bytes ?? null, createDirectories, expires: Date.now() + 10 * 60_000 });
       }
-      return { path: relative, changed, localSha256, remoteSha256, localBytes: local.bytes, remoteBytes: remote?.bytes ?? null, uploadToken: token };
+      return { path: relative, changed, localSha256, remoteSha256, localBytes: local.bytes, remoteBytes: remote?.bytes ?? null, createDirectories, uploadToken: token };
     });
   }
 
@@ -307,41 +324,29 @@ export class FtpWorkspace {
     const local = await this.localFile(relative);
     if (local.sha256 !== preview.localSha256) throw new UserError('Local file changed since the preview.');
     return this.withClient(async client => {
-      // A listing catches a remote file that appeared, disappeared, or changed
-      // size before any bytes are sent. A same-size change is caught by the
-      // full comparison right before the rename.
-      const current = await this.#remoteEntry(client, relative);
-      if ((current === null) !== (preview.remoteSha256 === null) || (current && Number.isSafeInteger(current.size) && current.size !== preview.remoteBytes)) {
-        throw new UserError('Remote file changed since the preview.');
+      // Create only the directories the preview showed. If another writer
+      // created one since, the approved change no longer applies.
+      const missing = await this.#missingDirectories(client, relative);
+      if (missing.length !== preview.createDirectories.length || missing.some((directory, i) => directory !== preview.createDirectories[i])) {
+        throw new UserError('Remote directories changed since the preview.');
       }
-      const parent = path.posix.dirname(relative);
-      const staged = path.posix.join(parent === '.' ? '' : parent, `.mcp-upload-${randomUUID()}.tmp`);
-      let backup = null;
+      const created = [];
+      try {
+        for (const directory of missing) {
+          await client.mkdir(directory);
+          created.push(directory);
+        }
+      } catch (error) {
+        throw await this.#removeCreated(client, created, error);
+      }
+      let backup;
       let stagedFile;
       try {
-        const { handle } = await this.#openLocal(relative);
-        if (!handle) throw new UserError('Local file changed during upload.');
-        const source = Readable.from(this.#localChunks(handle), { objectMode: false });
-        try { await client.uploadFrom(source, staged); }
-        finally {
-          source.destroy();
-          await handle.close();
-        }
-        stagedFile = await this.readRemote(client, staged);
-        if (stagedFile?.sha256 !== preview.localSha256) throw new UserError('Staged upload verification failed.');
-        const latestLocal = await this.localFile(relative);
-        if (latestLocal.sha256 !== preview.localSha256) throw new UserError('Local file changed during upload.');
-        const latestRemote = await this.readRemote(client, relative);
-        if ((latestRemote?.sha256 ?? null) !== preview.remoteSha256) throw new UserError('Remote file changed during upload.');
-        backup = await client.rename(staged, relative, latestRemote !== null);
+        ({ backup, stagedFile } = await this.#stageAndRename(client, relative, preview));
       } catch (error) {
-        try {
-          if (await this.entry(client, staged)) await client.remove(staged);
-        } catch {
-          const reason = error instanceof UserError ? error.message : 'Upload failed.';
-          throw new UserError(`${reason} Temporary remote file may remain at ${staged}.`);
-        }
-        throw error;
+        // Nothing was renamed into place, so the new directories hold no file
+        // of this upload. Remove them so the remote tree is as it was.
+        throw await this.#removeCreated(client, created, error);
       }
       const recovery = backup ? ` The previous version remains at ${backup}.` : '';
       // The staged bytes were verified by hash, and a rename does not change
@@ -358,8 +363,63 @@ export class FtpWorkspace {
         try { await client.remove(backup); }
         catch { warning = `Upload succeeded, but the previous version remains at ${backup}; remove it manually.`; }
       }
-      return { path: relative, status: 'uploaded', ...stagedFile, ...(warning ? { warning } : {}) };
+      return {
+        path: relative, status: 'uploaded', ...stagedFile,
+        ...(created.length ? { createdDirectories: created } : {}),
+        ...(warning ? { warning } : {})
+      };
     });
+  }
+
+  // Remove directories this upload created, innermost first. RMD and SFTP
+  // rmdir remove only an empty directory, so another writer's files are kept.
+  async #removeCreated(client, created, error) {
+    for (const directory of created.toReversed()) {
+      try { await client.rmdir(directory); }
+      catch {
+        const reason = error instanceof UserError ? error.message : 'Upload failed.';
+        return new UserError(`${reason} Created remote directory ${directory} may remain.`, { cause: error });
+      }
+    }
+    return error;
+  }
+
+  async #stageAndRename(client, relative, preview) {
+    // A listing catches a remote file that appeared, disappeared, or changed
+    // size before any bytes are sent. A same-size change is caught by the
+    // full comparison right before the rename.
+    const current = await this.#remoteEntry(client, relative);
+    if ((current === null) !== (preview.remoteSha256 === null) || (current && Number.isSafeInteger(current.size) && current.size !== preview.remoteBytes)) {
+      throw new UserError('Remote file changed since the preview.');
+    }
+    const parent = path.posix.dirname(relative);
+    const staged = path.posix.join(parent === '.' ? '' : parent, `.mcp-upload-${randomUUID()}.tmp`);
+    try {
+      const { handle } = await this.#openLocal(relative);
+      if (!handle) throw new UserError('Local file changed during upload.');
+      const source = Readable.from(this.#localChunks(handle), { objectMode: false });
+      try { await client.uploadFrom(source, staged); }
+      finally {
+        source.destroy();
+        await handle.close();
+      }
+      const stagedFile = await this.readRemote(client, staged);
+      if (stagedFile?.sha256 !== preview.localSha256) throw new UserError('Staged upload verification failed.');
+      const latestLocal = await this.localFile(relative);
+      if (latestLocal.sha256 !== preview.localSha256) throw new UserError('Local file changed during upload.');
+      const latestRemote = await this.readRemote(client, relative);
+      if ((latestRemote?.sha256 ?? null) !== preview.remoteSha256) throw new UserError('Remote file changed during upload.');
+      const backup = await client.rename(staged, relative, latestRemote !== null);
+      return { backup, stagedFile };
+    } catch (error) {
+      try {
+        if (await this.entry(client, staged)) await client.remove(staged);
+      } catch {
+        const reason = error instanceof UserError ? error.message : 'Upload failed.';
+        throw new UserError(`${reason} Temporary remote file may remain at ${staged}.`);
+      }
+      throw error;
+    }
   }
 }
 

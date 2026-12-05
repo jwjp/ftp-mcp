@@ -51,12 +51,12 @@ export function createServer(workspace) {
     annotations: { readOnlyHint: false }
   }, tool('remote_download', workspace, ({ path, expectedLocalSha256 }) => workspace.download(path, expectedLocalSha256)));
   server.registerTool('remote_preview_upload', {
-    description: 'Compare one local file with its remote counterpart and issue a short-lived token if upload is needed.',
+    description: 'Compare one local file with its remote counterpart and issue a short-lived token if upload is needed. createDirectories lists the missing remote parent directories the upload would create.',
     inputSchema: z.object({ path: relativeInput }),
     annotations: { readOnlyHint: true }
   }, tool('remote_preview_upload', workspace, ({ path }) => workspace.previewUpload(path)));
   server.registerTool('remote_upload', {
-    description: 'Upload exactly one file after preview. Reject changed local or remote content and verify uploaded bytes. Replacement may not be atomic.',
+    description: 'Upload exactly one file after preview, first creating the remote directories the preview listed. Reject changed local or remote content and verify uploaded bytes. Replacement may not be atomic.',
     inputSchema: z.object({ path: relativeInput, uploadToken: z.string().uuid() }),
     annotations: { readOnlyHint: false, destructiveHint: true }
   }, tool('remote_upload', workspace, ({ path, uploadToken }) => workspace.upload(path, uploadToken)));

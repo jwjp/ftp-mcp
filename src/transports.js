@@ -79,6 +79,10 @@ export class FtpTransport {
     return backup;
   }
   async remove(relative) { await this.client.remove(relative); }
+  // MKD and RMD act on one directory: no parents are created, and only an
+  // empty directory is removed.
+  async mkdir(relative) { await this.client.send(`MKD ${relative}`); }
+  async rmdir(relative) { await this.client.removeEmptyDir(relative); }
   async close() { this.client.close(); }
 }
 
@@ -203,6 +207,16 @@ export class SftpTransport {
     return null;
   }
   async remove(relative) { await this.#run('cleanup', () => this.client.delete(this.remote(relative), true)); }
+  // ssh2-sftp-client's mkdir() succeeds when the directory already exists.
+  // Call the SFTP request directly so a directory another writer created is
+  // reported, not adopted and later removed as this upload's own.
+  async mkdir(relative) {
+    const target = this.remote(relative);
+    await this.#run('directory creation', () => new Promise((resolve, reject) => {
+      this.client.sftp.mkdir(target, error => error ? reject(error) : resolve());
+    }));
+  }
+  async rmdir(relative) { await this.#run('directory cleanup', () => this.client.rmdir(this.remote(relative), false)); }
   async close() {
     if (!this.#timeoutError) await this.#run('disconnect', () => this.client.end());
   }
