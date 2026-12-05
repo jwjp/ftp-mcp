@@ -16,6 +16,15 @@ export function loadConfig(env = process.env) {
   if (!['ftp', 'ftps', 'ftps-implicit', 'sftp'].includes(protocol)) {
     throw new UserError('REMOTE_PROTOCOL must be ftp, ftps, ftps-implicit, or sftp.');
   }
+  const warnings = [];
+  // Older configurations relied on FTPS as the default. Keep that behavior,
+  // but say so: an SFTP or plain FTP server would otherwise fail confusingly.
+  if (env.REMOTE_PROTOCOL === undefined && env.FTP_SECURE === undefined) {
+    warnings.push('REMOTE_PROTOCOL is not set; using explicit FTPS (ftps). Set REMOTE_PROTOCOL to ftp, ftps, ftps-implicit, or sftp.');
+  }
+  if (protocol === 'ftp') {
+    warnings.push('plain FTP sends the password and files unencrypted. Use sftp or ftps if the server supports it.');
+  }
   const host = get('REMOTE_HOST', 'FTP_HOST');
   const user = get('REMOTE_USER', 'FTP_USER');
   const password = get('REMOTE_PASSWORD', 'FTP_PASS');
@@ -72,6 +81,6 @@ export function loadConfig(env = process.env) {
     secure: protocol === 'ftps' ? true : protocol === 'ftps-implicit' ? 'implicit' : false,
     remoteRoot: root, localRoot, extra, maxBytes, idleTimeoutMs,
     sftpPrivateKeyFile, sftpPassphrase: env.SFTP_PASSPHRASE,
-    sftpHostKeySha256, sftpTimeoutMs
+    sftpHostKeySha256, sftpTimeoutMs, warnings
   };
 }
