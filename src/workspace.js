@@ -30,6 +30,10 @@ export class FtpWorkspace {
   #clientQueue = Promise.resolve();
   #idle = null;
   #closed = false;
+  // Parent directories already checked during the current operation, per
+  // connection. Checking each once saves a LIST per level on every lookup;
+  // a server-side change between checks was never excluded anyway.
+  #verified = new WeakMap();
 
   constructor(config, clientFactory = () => createTransport(config)) {
     this.config = config;
@@ -56,15 +60,18 @@ export class FtpWorkspace {
 
   async #useClient(action) {
     const client = await this.#acquire();
+    this.#verified.set(client, new Set());
     let result;
     try {
       result = await action(client);
     } catch (error) {
+      this.#verified.delete(client);
       // A failed operation can leave a transfer half done or the connection
       // in an unknown state. Never hand that connection to the next caller.
       await closeQuietly(client);
       throw error;
     }
+    this.#verified.delete(client);
     await this.#release(client);
     return result;
   }
@@ -121,7 +128,10 @@ export class FtpWorkspace {
 
   async entry(client, relative) {
     const parts = relative.split('/');
+    const verified = this.#verified.get(client);
     for (let i = 0; i < parts.length; i++) {
+      const directory = parts.slice(0, i + 1).join('/');
+      if (i < parts.length - 1 && verified?.has(directory)) continue;
       const parent = parts.slice(0, i).join('/') || '.';
       const entries = await client.list(parent);
       const found = entries.find(item => item.name === parts[i]);
@@ -132,6 +142,7 @@ export class FtpWorkspace {
       if (found.type === FileType.SymbolicLink) throw new UserError('Remote symlink paths are not allowed.');
       if (i < parts.length - 1 && found.type !== FileType.Directory) throw new UserError('Remote parent is not a directory.');
       if (i === parts.length - 1) return found;
+      verified?.add(directory);
     }
   }
 
@@ -139,12 +150,16 @@ export class FtpWorkspace {
   // An existing parent must be a real directory.
   async #missingDirectories(client, relative) {
     const parts = relative.split('/').slice(0, -1);
+    const verified = this.#verified.get(client);
     for (let i = 0; i < parts.length; i++) {
+      const directory = parts.slice(0, i + 1).join('/');
+      if (verified?.has(directory)) continue;
       const parent = parts.slice(0, i).join('/') || '.';
       const found = (await client.list(parent)).find(item => item.name === parts[i]);
       if (!found) return parts.slice(i).map((_, j) => parts.slice(0, i + j + 1).join('/'));
       if (found.type === FileType.SymbolicLink) throw new UserError('Remote symlink paths are not allowed.');
       if (found.type !== FileType.Directory) throw new UserError('Remote parent is not a directory.');
+      verified?.add(directory);
     }
     return [];
   }
@@ -374,6 +389,7 @@ export class FtpWorkspace {
         for (const directory of missing) {
           await client.mkdir(directory);
           created.push(directory);
+          this.#verified.get(client)?.add(directory);
         }
       } catch (error) {
         throw await this.#removeCreated(client, created, error);
@@ -416,6 +432,7 @@ export class FtpWorkspace {
   // rmdir remove only an empty directory, so another writer's files are kept.
   async #removeCreated(client, created, error) {
     for (const directory of created.toReversed()) {
+      this.#verified.get(client)?.delete(directory);
       try { await client.rmdir(directory); }
       catch {
         const reason = error instanceof UserError ? error.message : 'Upload failed.';
