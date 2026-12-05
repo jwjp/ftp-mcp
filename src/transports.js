@@ -117,7 +117,12 @@ export class FtpTransport {
   async mode(relative) {
     const parent = path.posix.dirname(relative);
     const name = path.posix.basename(relative);
-    const permissions = (await this.client.list(parent)).find(entry => entry.name === name)?.permissions;
+    return this.modeFromListing((await this.client.list(parent)).find(entry => entry.name === name));
+  }
+  // The listing is the only source of FTP permissions, so an entry without
+  // them means there are none to keep.
+  modeFromListing(entry) {
+    const permissions = entry?.permissions;
     if (!permissions) return null;
     return (permissions.user << 6) | (permissions.group << 3) | permissions.world;
   }
