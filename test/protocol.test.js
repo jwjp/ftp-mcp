@@ -37,6 +37,10 @@ for (const mode of ['legacy', 'auto']) {
       const blocked = await client.callTool({ name: 'remote_download', arguments: { path: '../secret' } });
       assert.equal(blocked.isError, true);
       assert.match(blocked.content[0].text, /relative POSIX|parent/i);
+      const unreachable = await client.callTool({ name: 'remote_list', arguments: { path: '' } });
+      assert.equal(unreachable.isError, true);
+      assert.match(unreachable.content[0].text, /^Remote operation failed( \([A-Z0-9_]+\))?\./);
+      assert.doesNotMatch(unreachable.content[0].text, /test/);
     } finally {
       await client.close();
     }
