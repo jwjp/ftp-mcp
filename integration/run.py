@@ -1,0 +1,204 @@
+"""Exercise the MCP CLI against ephemeral FTP and SSH servers on loopback."""
+
+import base64
+import hashlib
+import logging
+import os
+import socket
+import struct
+import subprocess
+import tempfile
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from ipaddress import IPv4Address
+from pathlib import Path
+from threading import Thread
+
+import paramiko as ssh
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from paramiko.sftp import CMD_INIT, CMD_VERSION
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import FTPHandler, TLS_FTPHandler
+from pyftpdlib.servers import FTPServer
+
+HOST = "127.0.0.1"
+DRIVER = Path(__file__).with_name("transfer.mjs").resolve()
+
+
+def tls_credentials(directory):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, HOST)])
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(IPv4Address(HOST))]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_file, key_file = directory / "cert.pem", directory / "tls-key.pem"
+    cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    ))
+    return cert_file, key_file
+
+
+class ImplicitTLSHandler(TLS_FTPHandler):
+    def on_connect(self):
+        self.secure_connection(self.ssl_context)
+
+
+@contextmanager
+def serve_ftp(protocol, remote):
+    authorizer = DummyAuthorizer()
+    authorizer.add_user("fixture", "fixture-password", str(remote), perm="elradfmw")
+    handlers = {"ftp": FTPHandler, "ftps": TLS_FTPHandler, "ftps-implicit": ImplicitTLSHandler}
+
+    class Handler(handlers[protocol]):
+        pass
+
+    Handler.authorizer = authorizer
+    cert = ""
+    if protocol != "ftp":
+        cert, key = tls_credentials(remote.parent)
+        Handler.certfile, Handler.keyfile = str(cert), str(key)
+        Handler.tls_control_required = Handler.tls_data_required = True
+    server = FTPServer((HOST, 0), Handler)
+    thread = Thread(target=server.serve_forever, kwargs={"timeout": 0.1, "handle_exit": False}, daemon=True)
+    thread.start()
+    try:
+        yield server.socket.getsockname()[1], "", "", str(cert)
+    finally:
+        server.close_all()
+        thread.join(2)
+
+
+class KeyAuthentication(ssh.ServerInterface):
+    def __init__(self, client_key):
+        self.client_key = client_key
+
+    def get_allowed_auths(self, username):
+        return "publickey"
+
+    def check_auth_publickey(self, username, key):
+        return ssh.AUTH_SUCCESSFUL if username == "fixture" and key == self.client_key else ssh.AUTH_FAILED
+
+    def check_channel_request(self, kind, channel):
+        return ssh.OPEN_SUCCEEDED if kind == "session" else ssh.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+
+
+class SftpServer(ssh.SFTPServer):
+    def _send_server_version(self):
+        # Paramiko implements this extension but does not announce it by default.
+        packet, data = self._read_packet()
+        if packet != CMD_INIT:
+            raise ValueError("Expected SFTP INIT")
+        message = ssh.Message()
+        message.add_int(3)
+        message.add("posix-rename@openssh.com", "1")
+        self._send_packet(CMD_VERSION, message)
+        return struct.unpack(">I", data[:4])[0]
+
+
+class SftpFiles(ssh.SFTPServerInterface):
+    def __init__(self, server, root):
+        super().__init__(server)
+        self.root = root
+
+    def file(self, name):
+        result = (self.root / name.lstrip("/")).resolve()
+        if not result.is_relative_to(self.root):
+            raise PermissionError("Path outside fixture")
+        return result
+
+    def lstat(self, name):
+        return ssh.SFTPAttributes.from_stat(self.file(name).lstat())
+
+    stat = lstat
+
+    def list_folder(self, name):
+        return [ssh.SFTPAttributes.from_stat(item.lstat(), item.name) for item in self.file(name).iterdir()]
+
+    def open(self, name, flags, attr):
+        handle = ssh.SFTPHandle(flags)
+        descriptor = os.open(self.file(name), flags | getattr(os, "O_BINARY", 0), 0o600)
+        handle.readfile = handle.writefile = os.fdopen(descriptor, "wb" if flags & os.O_WRONLY else "rb")
+        return handle
+
+    def posix_rename(self, old, new):
+        os.replace(self.file(old), self.file(new))
+        return ssh.SFTP_OK
+
+    def remove(self, name):
+        self.file(name).unlink()
+        return ssh.SFTP_OK
+
+
+@contextmanager
+def serve_sftp(remote):
+    host_key, client_key = ssh.RSAKey.generate(2048), ssh.RSAKey.generate(2048)
+    key_file = remote.parent / "client-key"
+    client_key.write_private_key_file(str(key_file))
+    fingerprint = base64.b64encode(hashlib.sha256(host_key.asbytes()).digest()).decode().rstrip("=")
+
+    def handle(connection):
+        with ssh.Transport(connection) as transport:
+            transport.add_server_key(host_key)
+            transport.set_subsystem_handler("sftp", SftpServer, SftpFiles, remote)
+            try:
+                transport.start_server(server=KeyAuthentication(client_key))
+                transport.join(45)
+            except (EOFError, OSError, ssh.SSHException):
+                pass
+
+    with socket.socket() as listener:
+        listener.bind((HOST, 0))
+        listener.listen()
+
+        def accept():
+            while True:
+                try:
+                    connection, _ = listener.accept()
+                except OSError:
+                    return
+                Thread(target=handle, args=(connection,), daemon=True).start()
+
+        Thread(target=accept, daemon=True).start()
+        yield listener.getsockname()[1], str(key_file), fingerprint, ""
+
+
+def run(protocol):
+    with tempfile.TemporaryDirectory(prefix="ftp-mcp-integration-") as directory:
+        root = Path(directory).resolve()
+        remote, local = root / "remote", root / "local"
+        remote.mkdir()
+        local.mkdir()
+        target = remote / "target.txt"
+        target.write_text("original", encoding="utf-8")
+        inventory = remote / "inventory"
+        inventory.mkdir()
+        for index in range(201):
+            (inventory / f"item-{index}.txt").touch()
+        fixture = serve_sftp(remote) if protocol == "sftp" else serve_ftp(protocol, remote)
+        with fixture as (port, key, fingerprint, cert):
+            subprocess.run(
+                ["node", str(DRIVER), protocol, str(port), str(local), key, fingerprint, cert],
+                check=True,
+                timeout=45,
+            )
+            assert target.read_text(encoding="utf-8") == "replacement"
+            assert sorted(item.name for item in remote.iterdir()) == ["inventory", "target.txt"]
+    print(f"{protocol}: verified transfer and clean replacement", flush=True)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.ERROR)
+    for mode in ("ftp", "ftps", "ftps-implicit", "sftp"):
+        run(mode)

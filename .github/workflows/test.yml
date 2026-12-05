@@ -25,3 +25,12 @@ jobs:
       - run: npm test
       - run: npm audit --omit=dev --audit-level=moderate
         if: runner.os == 'Linux'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: integration/requirements.txt
+      - run: python -m pip install -r integration/requirements.txt
+      - name: Verify FTP, FTPS, and SFTP transfers
+        run: python integration/run.py
+        timeout-minutes: 5

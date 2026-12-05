@@ -136,4 +136,11 @@ npm test
 npm audit --omit=dev
 ```
 
-Tests cover path restrictions, FTP and SFTP transport behavior, upload previews, and legacy and current MCP stdio handshakes. Test against your own server before relying on a production upload. Contributions are welcome under the MIT license.
+Tests cover path restrictions, FTP and SFTP transport behavior, upload previews, and legacy and current MCP stdio handshakes. The integration suite starts temporary loopback servers and checks downloads, verified replacements, and server identity validation through the stdio MCP tools. Run it with Python 3.14 and Node.js on your PATH:
+
+```sh
+python -m pip install -r integration/requirements.txt
+python integration/run.py
+```
+
+Test against your own server before relying on a production upload. Contributions are welcome under the MIT license.

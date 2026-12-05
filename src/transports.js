@@ -32,7 +32,11 @@ export class FtpTransport {
     // a backup name until the staged file takes its place.
     const parent = path.posix.dirname(to);
     const backup = path.posix.join(parent === '.' ? '' : parent, `.mcp-backup-${randomUUID()}.tmp`);
-    await this.client.rename(to, backup);
+    try { await this.client.rename(to, backup); }
+    catch (error) {
+      // A lost reply can leave the original under its backup name.
+      throw new UserError(`Could not confirm the FTP backup move; check ${to} and ${backup} before retrying.`, { cause: error });
+    }
     try {
       await this.client.rename(from, to);
     } catch (error) {
