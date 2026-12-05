@@ -289,7 +289,7 @@ export class FtpWorkspace {
       const token = changed ? randomUUID() : null;
       if (token) {
         if (this.previews.size >= 100) this.previews.delete(this.previews.keys().next().value);
-        this.previews.set(token, { relative, localSha256, remoteSha256, expires: Date.now() + 10 * 60_000 });
+        this.previews.set(token, { relative, localSha256, remoteSha256, remoteBytes: remote?.bytes ?? null, expires: Date.now() + 10 * 60_000 });
       }
       return { path: relative, changed, localSha256, remoteSha256, localBytes: local.bytes, remoteBytes: remote?.bytes ?? null, uploadToken: token };
     });
@@ -307,11 +307,17 @@ export class FtpWorkspace {
     const local = await this.localFile(relative);
     if (local.sha256 !== preview.localSha256) throw new UserError('Local file changed since the preview.');
     return this.withClient(async client => {
-      const remote = await this.readRemote(client, relative);
-      if ((remote?.sha256 ?? null) !== preview.remoteSha256) throw new UserError('Remote file changed since the preview.');
+      // A listing catches a remote file that appeared, disappeared, or changed
+      // size before any bytes are sent. A same-size change is caught by the
+      // full comparison right before the rename.
+      const current = await this.#remoteEntry(client, relative);
+      if ((current === null) !== (preview.remoteSha256 === null) || (current && Number.isSafeInteger(current.size) && current.size !== preview.remoteBytes)) {
+        throw new UserError('Remote file changed since the preview.');
+      }
       const parent = path.posix.dirname(relative);
       const staged = path.posix.join(parent === '.' ? '' : parent, `.mcp-upload-${randomUUID()}.tmp`);
       let backup = null;
+      let stagedFile;
       try {
         const { handle } = await this.#openLocal(relative);
         if (!handle) throw new UserError('Local file changed during upload.');
@@ -321,7 +327,7 @@ export class FtpWorkspace {
           source.destroy();
           await handle.close();
         }
-        const stagedFile = await this.readRemote(client, staged);
+        stagedFile = await this.readRemote(client, staged);
         if (stagedFile?.sha256 !== preview.localSha256) throw new UserError('Staged upload verification failed.');
         const latestLocal = await this.localFile(relative);
         if (latestLocal.sha256 !== preview.localSha256) throw new UserError('Local file changed during upload.');
@@ -338,16 +344,21 @@ export class FtpWorkspace {
         throw error;
       }
       const recovery = backup ? ` The previous version remains at ${backup}.` : '';
+      // The staged bytes were verified by hash, and a rename does not change
+      // them. Confirm the rename put a file of that size in place; another
+      // full read could not exclude a writer that changes it afterwards.
       let uploaded;
-      try { uploaded = await this.readRemote(client, relative); }
+      try { uploaded = await this.entry(client, relative); }
       catch { throw new UserError(`Upload rename completed, but verification failed; inspect the remote file before retrying.${recovery}`); }
-      if (uploaded?.sha256 !== preview.localSha256) throw new UserError(`Upload verification failed; inspect the remote file before retrying.${recovery}`);
+      if (uploaded?.type !== FileType.File || (Number.isSafeInteger(uploaded.size) && uploaded.size !== stagedFile.bytes)) {
+        throw new UserError(`Upload verification failed; inspect the remote file before retrying.${recovery}`);
+      }
       let warning;
       if (backup) {
         try { await client.remove(backup); }
         catch { warning = `Upload succeeded, but the previous version remains at ${backup}; remove it manually.`; }
       }
-      return { path: relative, status: 'uploaded', ...uploaded, ...(warning ? { warning } : {}) };
+      return { path: relative, status: 'uploaded', ...stagedFile, ...(warning ? { warning } : {}) };
     });
   }
 }
