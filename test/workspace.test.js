@@ -305,7 +305,7 @@ test('configuration requires an existing local root and validates FTP mode', asy
   assert.equal(loadConfig({ ...env, FTP_HOST: '::1' }).host, '::1');
 });
 
-test('configuration treats empty values as unset', async t => {
+test('configuration treats empty and blank values as unset', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   // An MCP client leaves "" behind for an unset ${VAR} reference.
@@ -316,6 +316,14 @@ test('configuration treats empty values as unset', async t => {
   assert.equal(blank.port, 21);
   assert.equal(blank.protocol, 'ftp');
   assert.throws(() => loadConfig({ ...env, FTP_HOST: '', REMOTE_HOST: '' }), /Missing REMOTE_HOST/);
+  const spaces = loadConfig({ ...env, REMOTE_HOST: '  ', REMOTE_PASSWORD: '	', REMOTE_PORT: ' ', REMOTE_PROTOCOL: '   ', REMOTE_EXCLUDE: ' ' });
+  assert.equal(spaces.host, 'example.com');
+  assert.equal(spaces.password, 'p');
+  assert.equal(spaces.port, 21);
+  assert.equal(spaces.protocol, 'ftp');
+  assert.deepEqual(spaces.extra, []);
+  // Only blank values are dropped; a password keeps its own spaces.
+  assert.equal(loadConfig({ ...env, REMOTE_PASSWORD: ' secret ' }).password, ' secret ');
 });
 
 test('excludes credential stores and agent configuration', () => {

@@ -7,9 +7,11 @@ export const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 
 export function loadConfig(env = process.env) {
   // MCP clients often substitute an unset variable reference such as
-  // "${MY_REMOTE_HOST}" with an empty string. Treat empty values as unset so
-  // they fall back to legacy names and defaults instead of overriding them.
-  env = Object.fromEntries(Object.entries(env).filter(([, value]) => value !== ''));
+  // "${MY_REMOTE_HOST}" with an empty string, and a hand-edited value may be
+  // only spaces. Treat blank values as unset so they fall back to legacy names
+  // and defaults instead of overriding them. Other values keep their spaces,
+  // which a password may contain.
+  env = Object.fromEntries(Object.entries(env).filter(([, value]) => typeof value !== 'string' || value.trim() !== ''));
   const get = (name, legacy) => env[name] ?? env[legacy];
   const legacyProtocol = env.FTP_SECURE === 'false' ? 'ftp' : env.FTP_SECURE === 'implicit' ? 'ftps-implicit' : 'ftps';
   const protocol = env.REMOTE_PROTOCOL ?? legacyProtocol;
