@@ -4,8 +4,11 @@ import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Writable } from 'node:stream';
+import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { loadConfig } from '../src/config.js';
+import { UserError } from '../src/paths.js';
 import { SftpTransport } from '../src/transports.js';
 import { FtpWorkspace } from '../src/workspace.js';
 
@@ -24,6 +27,11 @@ test('SFTP configuration selects port 22 and requires a pinned host key', async 
   assert.equal(config.port, 22);
   assert.equal(config.protocol, 'sftp');
   assert.equal(config.sftpHostKeySha256, fingerprint);
+  assert.equal(config.sftpTimeoutMs, 30_000);
+  assert.equal(loadConfig({ ...env, SFTP_TIMEOUT_MS: '1500' }).sftpTimeoutMs, 1500);
+  for (const timeout of ['0', '-1', '1.5', '2147483648', 'invalid']) {
+    assert.throws(() => loadConfig({ ...env, SFTP_TIMEOUT_MS: timeout }), /SFTP_TIMEOUT_MS/);
+  }
   assert.throws(() => loadConfig({ ...env, SFTP_HOST_KEY_SHA256: '' }), /host key/i);
   assert.throws(() => loadConfig({ ...env, REMOTE_PASSWORD: '' }), /REMOTE_PASSWORD|PRIVATE_KEY/i);
   const keyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-key-'));
@@ -33,6 +41,104 @@ test('SFTP configuration selects port 22 and requires a pinned host key', async 
   assert.equal(loadConfig({ ...env, REMOTE_PASSWORD: '', SFTP_PRIVATE_KEY_FILE: key }).sftpPrivateKeyFile, await fs.realpath(key));
   await fs.copyFile(key, path.join(local, 'id_ed25519'));
   assert.throws(() => loadConfig({ ...env, SFTP_PRIVATE_KEY_FILE: path.join(local, 'id_ed25519') }), /outside LOCAL_ROOT/);
+});
+
+test('SFTP rename timeout closes the connection and reports the uncertain result', async () => {
+  let destroyed = 0;
+  const transport = new SftpTransport({ sftpTimeoutMs: 25 }, {
+    client: { destroy() { destroyed++; } },
+    async exists() { return 'd'; },
+    posixRename() { return new Promise(() => {}); },
+    list() { assert.fail('a timed-out connection must not be reused'); },
+    end() { assert.fail('a timed-out connection has already been destroyed'); }
+  });
+  await transport.cd('/project');
+  await assert.rejects(transport.rename('stage', 'target', true), /SFTP rename timed out.*Inspect target.*may have completed/);
+  await assert.rejects(transport.list('.'), /SFTP rename timed out/);
+  await transport.close();
+  assert.equal(destroyed, 1);
+});
+
+// Writes chunks to a get() target with a pause before each, as a slow server would.
+function trickle(target, chunks, pauseMs) {
+  return new Promise((resolve, reject) => {
+    target.once('error', reject);
+    (async () => {
+      for (const chunk of chunks) {
+        await sleep(pauseMs);
+        if (target.destroyed) return;
+        target.write(chunk);
+      }
+      target.end();
+      resolve();
+    })();
+  });
+}
+
+function collector() {
+  const chunks = [];
+  const sink = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk); callback(); } });
+  return { sink, data: () => Buffer.concat(chunks) };
+}
+
+test('SFTP transfers time out on inactivity, not on total duration', async () => {
+  let destroyed = 0;
+  const stored = new Map();
+  const slow = Array.from({ length: 6 }, (_, i) => Buffer.alloc(10, i));
+  const transport = new SftpTransport({ sftpTimeoutMs: 60 }, {
+    client: { destroy() { destroyed++; } },
+    async exists() { return 'd'; },
+    get(remote, target) { return trickle(target, slow, 25); },
+    async put(source, remote) {
+      const chunks = [];
+      for await (const chunk of source) {
+        await sleep(25);
+        chunks.push(chunk);
+      }
+      stored.set(remote, Buffer.concat(chunks));
+    }
+  });
+  await transport.cd('/project');
+  // Both transfers take about 150 ms, well over the 60 ms timeout, but keep moving.
+  const { sink, data } = collector();
+  await transport.downloadTo(sink, 'slow.bin');
+  assert.deepEqual(data(), Buffer.concat(slow));
+  const upload = Buffer.alloc(6 * 64 * 1024, 7);
+  await transport.uploadFrom(upload, 'up.bin');
+  assert.deepEqual(stored.get('/project/up.bin'), upload);
+  assert.equal(destroyed, 0);
+
+  for (const stalled of [
+    { get() { return new Promise(() => {}); } },
+    { put() { return new Promise(() => {}); } }
+  ]) {
+    let closed = 0;
+    const stuck = new SftpTransport({ sftpTimeoutMs: 60 }, {
+      client: { destroy() { closed++; } },
+      async exists() { return 'd'; },
+      ...stalled
+    });
+    await stuck.cd('/project');
+    const transfer = stalled.get ? stuck.downloadTo(collector().sink, 'x') : stuck.uploadFrom(Buffer.from('x'), 'x');
+    await assert.rejects(transfer, /SFTP (download|upload) timed out after 60 ms without progress/);
+    assert.equal(closed, 1);
+  }
+});
+
+test('SFTP download reports the sink error, such as the byte limit', async () => {
+  const transport = new SftpTransport({}, {
+    async exists() { return 'd'; },
+    get(remote, target) { return trickle(target, [Buffer.alloc(8), Buffer.alloc(8)], 1); }
+  });
+  await transport.cd('/project');
+  let bytes = 0;
+  const limited = new Writable({
+    write(chunk, _encoding, callback) {
+      bytes += chunk.length;
+      callback(bytes > 10 ? new UserError('Remote file exceeds REMOTE_MAX_FILE_BYTES.') : null);
+    }
+  });
+  await assert.rejects(transport.downloadTo(limited, 'big.bin'), error => error instanceof UserError && /REMOTE_MAX_FILE_BYTES/.test(error.message));
 });
 
 test('SFTP transport verifies host key and supports single-file workflow', async t => {
@@ -58,7 +164,7 @@ test('SFTP transport verifies host key and supports single-file workflow', async
       return dir === '/project' ? [...names.values(), { name: 'link', type: 'l', size: 0 }] : [...names.values()];
     },
     async get(remote, target) { target.end(files.get(remote)); await once(target, 'finish'); },
-    async put(source, remote) { files.set(remote, Buffer.from(source)); },
+    async put(source, remote) { files.set(remote, Buffer.concat(await source.toArray())); },
     async posixRename(from, to) { files.set(to, files.get(from)); files.delete(from); },
     async rename(from, to) { files.set(to, files.get(from)); files.delete(from); },
     async delete(remote) { files.delete(remote); },

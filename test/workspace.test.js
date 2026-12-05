@@ -215,6 +215,7 @@ test('failed FTP replacement reports recovery paths even if rollback and cleanup
     const fake = fakeClient(files);
     const rename = fake.rename;
     const transport = new FtpTransport({}, {
+      list: fake.list,
       async rename(from, to) {
         if (to === 'a.php') throw new Error('rename refused');
         await rename(from, to);
@@ -262,7 +263,7 @@ test('excludes credential stores and agent configuration', () => {
   assert.equal(safePath('docs/claude.md'), 'docs/claude.md');
 });
 
-test('list reports when entries beyond the limit are hidden', async t => {
+test('list pages through allowed entries in name order', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const config = { remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 };
@@ -272,7 +273,19 @@ test('list reports when entries beyond the limit are hidden', async t => {
   assert.equal(full.truncated, false);
   const over = await new FtpWorkspace(config, () => fakeClient(new Map([...make(200), ['.env', Buffer.from('x')]]))).list();
   assert.equal(over.truncated, false, 'excluded entries do not count toward the limit');
-  const more = await new FtpWorkspace(config, () => fakeClient(make(201))).list();
+  const files = make(201);
+  const workspace = new FtpWorkspace(config, () => fakeClient(files));
+  const more = await workspace.list();
   assert.equal(more.entries.length, 200);
   assert.equal(more.truncated, true);
+  assert.equal(more.nextCursor, more.entries.at(-1).name);
+  const expected = [...files.keys()].sort();
+  assert.deepEqual(more.entries.map(entry => entry.name), expected.slice(0, 200));
+  files.delete(more.nextCursor);
+  files.set('before-cursor.txt', Buffer.from('new'));
+  const last = await workspace.list('', more.nextCursor);
+  assert.deepEqual(last.entries.map(entry => entry.name), expected.slice(200));
+  assert.equal(last.truncated, false);
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual(await workspace.list('', expected.at(-1)), { entries: [], truncated: false, nextCursor: null });
 });

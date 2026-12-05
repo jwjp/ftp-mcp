@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from ipaddress import IPv4Address
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 
 import paramiko as ssh
 from cryptography import x509
@@ -127,6 +127,8 @@ class SftpFiles(ssh.SFTPServerInterface):
         return [ssh.SFTPAttributes.from_stat(item.lstat(), item.name) for item in self.file(name).iterdir()]
 
     def open(self, name, flags, attr):
+        if name == "/inventory/item-0.txt":
+            Event().wait(5)
         handle = ssh.SFTPHandle(flags)
         descriptor = os.open(self.file(name), flags | getattr(os, "O_BINARY", 0), 0o600)
         handle.readfile = handle.writefile = os.fdopen(descriptor, "wb" if flags & os.O_WRONLY else "rb")

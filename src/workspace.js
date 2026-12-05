@@ -53,7 +53,7 @@ export class FtpWorkspace {
     }
   }
 
-  async list(relative = '') {
+  async list(relative = '', cursor = '') {
     relative = safePath(relative, this.config.extra, { allowRoot: true });
     return this.withClient(async client => {
       if (relative) {
@@ -61,10 +61,14 @@ export class FtpWorkspace {
         if (!entry || entry.type !== FileType.Directory) throw new UserError('Remote directory does not exist.');
       }
       const allowed = (await client.list(relative || '.'))
-        .filter(item => !item.name.includes('/') && !safeExcluded(relative, item.name, this.config.extra) && item.type !== FileType.SymbolicLink);
+        .filter(item => item.name > cursor && !item.name.includes('/') && !safeExcluded(relative, item.name, this.config.extra) && item.type !== FileType.SymbolicLink)
+        .sort((a, b) => a.name < b.name ? -1 : Number(a.name > b.name));
+      const page = allowed.slice(0, LIST_LIMIT);
+      const truncated = allowed.length > LIST_LIMIT;
       return {
-        entries: allowed.slice(0, LIST_LIMIT).map(item => ({ name: item.name, type: item.type === FileType.Directory ? 'directory' : 'file', size: item.size, modifiedAt: item.modifiedAt?.toISOString() ?? null })),
-        truncated: allowed.length > LIST_LIMIT
+        entries: page.map(item => ({ name: item.name, type: item.type === FileType.Directory ? 'directory' : 'file', size: item.size, modifiedAt: item.modifiedAt?.toISOString() ?? null })),
+        truncated,
+        nextCursor: truncated ? page.at(-1).name : null
       };
     });
   }

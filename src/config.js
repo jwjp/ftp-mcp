@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { relativePath, UserError, withinRoot } from './paths.js';
 
+export const DEFAULT_SFTP_TIMEOUT_MS = 30_000;
+
 export function loadConfig(env = process.env) {
   const get = (name, legacy) => env[name] ?? env[legacy];
   const legacyProtocol = env.FTP_SECURE === 'false' ? 'ftp' : env.FTP_SECURE === 'implicit' ? 'ftps-implicit' : 'ftps';
@@ -34,7 +36,12 @@ export function loadConfig(env = process.env) {
 
   let sftpPrivateKeyFile = null;
   let sftpHostKeySha256 = null;
+  let sftpTimeoutMs = DEFAULT_SFTP_TIMEOUT_MS;
   if (protocol === 'sftp') {
+    sftpTimeoutMs = Number(env.SFTP_TIMEOUT_MS || DEFAULT_SFTP_TIMEOUT_MS);
+    if (!Number.isSafeInteger(sftpTimeoutMs) || sftpTimeoutMs < 1 || sftpTimeoutMs > 2_147_483_647) {
+      throw new UserError('SFTP_TIMEOUT_MS must be an integer between 1 and 2147483647.');
+    }
     if (env.SFTP_PRIVATE_KEY_FILE) {
       sftpPrivateKeyFile = path.resolve(env.SFTP_PRIVATE_KEY_FILE);
       if (!fs.statSync(sftpPrivateKeyFile, { throwIfNoEntry: false })?.isFile()) throw new UserError('SFTP_PRIVATE_KEY_FILE must be an existing file.');
@@ -56,6 +63,6 @@ export function loadConfig(env = process.env) {
     secure: protocol === 'ftps' ? true : protocol === 'ftps-implicit' ? 'implicit' : false,
     remoteRoot: root, localRoot, extra, maxBytes,
     sftpPrivateKeyFile, sftpPassphrase: env.SFTP_PASSPHRASE,
-    sftpHostKeySha256
+    sftpHostKeySha256, sftpTimeoutMs
   };
 }

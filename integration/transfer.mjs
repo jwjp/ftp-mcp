@@ -42,6 +42,17 @@ if (protocol !== 'ftp') {
   });
 }
 
+if (protocol === 'sftp') {
+  await withClient({ SFTP_TIMEOUT_MS: '2000' }, async call => {
+    const stalled = await call('remote_download', { path: 'inventory/item-0.txt' });
+    assert.equal(stalled.isError, true);
+    assert.match(stalled.content[0].text, /SFTP download timed out after 2000 ms/);
+    const next = await call('remote_download', { path: 'inventory/item-1.txt' });
+    assert.ok(!next.isError, next.content[0]?.text);
+    assert.equal(JSON.parse(next.content[0].text).status, 'downloaded');
+  });
+}
+
 await withClient(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}, async call => {
   async function invoke(name, args) {
     const result = await call(name, args);
@@ -55,6 +66,10 @@ await withClient(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}, async call => {
   const inventory = await invoke('remote_list', { path: 'inventory' });
   assert.equal(inventory.truncated, true);
   assert.equal(inventory.entries.length, 200);
+  const lastPage = await invoke('remote_list', { path: 'inventory', cursor: inventory.nextCursor });
+  assert.deepEqual(lastPage.entries.map(entry => entry.name), ['item-99.txt']);
+  assert.equal(lastPage.truncated, false);
+  assert.equal(lastPage.nextCursor, null);
   assert.equal((await invoke('remote_download', { path: name })).status, 'downloaded');
   const localFile = path.join(localRoot, name);
   assert.equal(await fs.readFile(localFile, 'utf8'), 'original');
