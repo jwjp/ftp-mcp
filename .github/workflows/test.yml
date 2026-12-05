@@ -22,8 +22,8 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      # Hosted runners create no 8.3 short names. Allow them on the temp volume
-      # so the short-name exclusion test can assign one with fsutil.
+      # Make sure the temp volume allows 8.3 short names, so the short-name
+      # exclusion test gets one (or can assign one with fsutil) and runs.
       - name: Enable 8.3 short names on the temp volume
         if: runner.os == 'Windows'
         shell: pwsh
