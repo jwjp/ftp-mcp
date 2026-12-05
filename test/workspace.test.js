@@ -80,7 +80,7 @@ test('downloads selectively and rejects overwriting an unacknowledged local chan
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const files = new Map([['src/a.php', Buffer.from('remote')], ['vendor/skip.php', Buffer.from('skip')]]);
   const workspace = new FtpWorkspace({ host: 'example', port: 21, user: 'u', password: 'p', secure: true, remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files));
-  assert.deepEqual((await workspace.list()).map(item => item.name), ['src']);
+  assert.deepEqual((await workspace.list()).entries.map(item => item.name), ['src']);
   assert.equal((await workspace.download('src/a.php')).status, 'downloaded');
   if (process.platform !== 'win32') {
     const file = path.join(root, 'src', 'a.php');
@@ -185,7 +185,7 @@ test('FTP backup is kept until final verification and excluded from transfers', 
       assert.equal(backup, undefined);
     } else {
       assert.equal(files.get(backup)?.toString(), 'old');
-      assert.deepEqual((await workspace.list()).map(entry => entry.name), ['a.php']);
+      assert.deepEqual((await workspace.list()).entries.map(entry => entry.name), ['a.php']);
       await assert.rejects(workspace.download(backup), /excluded/);
     }
   }
@@ -202,4 +202,30 @@ test('configuration requires an existing local root and validates FTP mode', asy
   assert.equal(loadConfig({ ...env, FTP_SECURE: 'implicit', FTP_PORT: '2121' }).port, 2121);
   assert.throws(() => loadConfig({ ...env, FTP_REMOTE_ROOT: '/../secret' }));
   assert.throws(() => loadConfig({ ...env, FTP_PASS: 'line\nbreak' }), /unsupported by FTP/);
+  for (const host of ['ftp://example.com', 'user@example.com', 'example.com/site', 'example .com']) {
+    assert.throws(() => loadConfig({ ...env, FTP_HOST: host }), /REMOTE_HOST/);
+  }
+  assert.equal(loadConfig({ ...env, FTP_HOST: '::1' }).host, '::1');
+});
+
+test('excludes credential stores and agent configuration', () => {
+  for (const bad of ['.ssh/id_ed25519', 'home/.netrc', '.git-credentials', 'admin/.htpasswd', '.claude/settings.json', 'sub/.codex/config.toml', '.CLAUDE/settings.local.json']) {
+    assert.throws(() => safePath(bad), /excluded/);
+  }
+  assert.equal(safePath('docs/claude.md'), 'docs/claude.md');
+});
+
+test('list reports when entries beyond the limit are hidden', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const config = { remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 };
+  const make = count => new Map(Array.from({ length: count }, (_, i) => [`f${i}.txt`, Buffer.from('x')]));
+  const full = await new FtpWorkspace(config, () => fakeClient(make(200))).list();
+  assert.equal(full.entries.length, 200);
+  assert.equal(full.truncated, false);
+  const over = await new FtpWorkspace(config, () => fakeClient(new Map([...make(200), ['.env', Buffer.from('x')]]))).list();
+  assert.equal(over.truncated, false, 'excluded entries do not count toward the limit');
+  const more = await new FtpWorkspace(config, () => fakeClient(make(201))).list();
+  assert.equal(more.entries.length, 200);
+  assert.equal(more.truncated, true);
 });

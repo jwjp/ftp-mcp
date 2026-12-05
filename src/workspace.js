@@ -7,6 +7,7 @@ import { localPath, safePath, UserError } from './paths.js';
 import { createTransport } from './transports.js';
 
 const sha256 = data => createHash('sha256').update(data).digest('hex');
+export const LIST_LIMIT = 200;
 
 export class FtpWorkspace {
   constructor(config, clientFactory = () => createTransport(config)) {
@@ -59,9 +60,12 @@ export class FtpWorkspace {
         const entry = await this.entry(client, relative);
         if (!entry || entry.type !== FileType.Directory) throw new UserError('Remote directory does not exist.');
       }
-      const entries = await client.list(relative || '.');
-      return entries.filter(item => !item.name.includes('/') && !safeExcluded(relative, item.name, this.config.extra) && item.type !== FileType.SymbolicLink)
-        .slice(0, 200).map(item => ({ name: item.name, type: item.type === FileType.Directory ? 'directory' : 'file', size: item.size, modifiedAt: item.modifiedAt?.toISOString() ?? null }));
+      const allowed = (await client.list(relative || '.'))
+        .filter(item => !item.name.includes('/') && !safeExcluded(relative, item.name, this.config.extra) && item.type !== FileType.SymbolicLink);
+      return {
+        entries: allowed.slice(0, LIST_LIMIT).map(item => ({ name: item.name, type: item.type === FileType.Directory ? 'directory' : 'file', size: item.size, modifiedAt: item.modifiedAt?.toISOString() ?? null })),
+        truncated: allowed.length > LIST_LIMIT
+      };
     });
   }
 

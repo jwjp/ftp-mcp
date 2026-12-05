@@ -1,7 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-const DEFAULT_EXCLUDES = ['.git', '.env', '.mcp.json', 'node_modules', 'vendor'];
+// Version control, secrets, dependency trees, and agent or MCP configuration
+// that a downloaded file could use to run commands on this machine.
+const DEFAULT_EXCLUDES = [
+  '.git', '.env', 'node_modules', 'vendor',
+  '.ssh', '.netrc', '.git-credentials', '.htpasswd',
+  '.mcp.json', '.claude', '.codex'
+];
 const TRANSFER_TEMP = /^\.mcp-(?:upload|backup|download)-[0-9a-f-]{36}\.tmp$/iu;
 
 // Windows device names refer to devices, not files, with or without an extension.

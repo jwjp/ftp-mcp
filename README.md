@@ -12,13 +12,13 @@ The server has no recursive sync, remote delete, or shell execution tool. In ver
 
 ## Install
 
-Once the npm release is available, install the public `@jwjp/ftp-mcp` package globally. Its executable remains `ftp-workspace-mcp` to avoid a command name collision with the existing unscoped `ftp-mcp` package:
+Install the public `@jwjp/ftp-mcp` package globally. Its executable is `ftp-workspace-mcp`, which avoids a command name collision with the existing unscoped `ftp-mcp` package:
 
 ```sh
 npm install -g @jwjp/ftp-mcp
 ```
 
-Until that release, install from GitHub:
+Or run it from a GitHub checkout:
 
 ```sh
 git clone https://github.com/jwjp/ftp-mcp.git
@@ -45,11 +45,11 @@ Set the following variables in the environment that launches the MCP server. Kee
 | `REMOTE_EXCLUDE` | Optional comma-separated additional names or relative paths, such as `uploads,logs,cache` |
 | `REMOTE_MAX_FILE_BYTES` | Optional per-file limit; default 10 MiB, maximum 100 MiB |
 
-SFTP is SSH File Transfer Protocol, not FTP over TLS. For SFTP, get the SSH host key fingerprint from your hosting provider or another trusted channel before connecting. The server rejects a mismatched host key. FTP sends credentials in plaintext; use SFTP or FTPS if available. FTPS certificate verification remains enabled.
+SFTP is SSH File Transfer Protocol, not FTP over TLS. For SFTP, get the SSH host key fingerprint from your hosting provider or another trusted channel before connecting. The server rejects a mismatched host key. FTP sends credentials in plaintext; use SFTP or FTPS if available. The server prints a warning to stderr when it starts with plain FTP. FTPS certificate verification remains enabled.
 
 The former `FTP_*` variables still work for existing FTP/FTPS configurations. A missing `REMOTE_PROTOCOL` follows the old `FTP_SECURE` setting (`true` → `ftps`, `false` → `ftp`, `implicit` → `ftps-implicit`). New configurations should use the `REMOTE_*` names and explicitly set the protocol.
 
-The built-in exclusion list blocks `.git`, `.env` and `.env.*`, `.mcp.json`, `vendor`, and `node_modules` anywhere in the path. Extra entries match a name segment or an exact relative path and its descendants, case-insensitively. Review exclusions for each project. Install dependencies or build generated files locally when appropriate.
+The built-in exclusion list blocks these names anywhere in the path: `.git`, `.env` and `.env.*`, `vendor`, `node_modules`, credential files (`.ssh`, `.netrc`, `.git-credentials`, `.htpasswd`), and agent or MCP configuration (`.mcp.json`, `.claude`, `.codex`). Agent configuration is excluded because a downloaded settings file could make a local agent run commands. Extra entries match a name segment or an exact relative path and its descendants, case-insensitively. Review exclusions for each project. Install dependencies or build generated files locally when appropriate.
 
 ### VS Code with GitHub Copilot
 
@@ -109,7 +109,7 @@ Replace the script path and set the required variables locally before starting C
 
 ## File workflow
 
-1. `remote_list({"path":""})`, then list only relevant subdirectories.
+1. `remote_list({"path":""})`, then list only relevant subdirectories. The result has `entries` and `truncated`; `truncated` is `true` when the directory holds more than 200 allowed entries.
 2. `remote_download({"path":"src/example.php"})`. If a local copy differs, the tool returns its SHA-256; compare it before replacing it with `expectedLocalSha256`.
 3. Edit and test locally.
 4. `remote_preview_upload({"path":"src/example.php"})`. Review the path and both hashes. It returns an `uploadToken` when content differs.
@@ -126,6 +126,7 @@ Each MCP process runs one upload or download at a time. Other MCP processes, edi
 - Remote symlink detection depends on the server listing and cannot prevent a server-side path change between validation and transfer.
 - The MCP tools exclude their reserved temporary and backup names. Configure access to these files separately if the remote directory is served over HTTP.
 - On Unix-like systems, new downloads are created with owner-only permissions, and replacing an existing file preserves its read, write, and execute permission bits.
+- Unexpected transport errors return only an error code to the MCP client, such as `550` or `ECONNREFUSED`. The full message goes to stderr, the client's server log, with the configured password and passphrase redacted.
 - No remote credentials or project files are stored in this repository. Reads and previews use memory. Downloads create a temporary file beside the local target before renaming it; uploads create a temporary file beside the remote target and may briefly create a backup on FTP replacement. Cleanup is attempted after failure, but a connection loss can prevent it.
 
 ## Development

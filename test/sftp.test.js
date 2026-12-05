@@ -66,7 +66,7 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   };
   const config = { protocol: 'sftp', host: 'example.com', port: 22, user: 'u', password: 'p', remoteRoot: '/project', localRoot: local, extra: [], maxBytes: 1024, sftpHostKeySha256: fingerprint };
   const workspace = new FtpWorkspace(config, () => new SftpTransport(config, fake));
-  assert.deepEqual((await workspace.list()).map(item => item.name), ['src']);
+  assert.deepEqual((await workspace.list()).entries.map(item => item.name), ['src']);
   await assert.rejects(workspace.download('link'), /symlink/i);
   assert.equal((await workspace.download('src/a.php')).status, 'downloaded');
   await fs.writeFile(path.join(local, 'src', 'a.php'), 'new');
