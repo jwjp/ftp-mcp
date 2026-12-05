@@ -561,3 +561,57 @@ test('a replacement keeps the permissions of the file it replaces', async t => {
   assert.equal(files.get('config.php').toString(), 'newer secret');
   assert.match(refused.warning, /refused to keep the previous permissions \(600\); check config\.php/);
 });
+
+test('REMOTE_ALLOW_DELETE is off unless set to true', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const env = { REMOTE_PROTOCOL: 'ftps', REMOTE_HOST: 'example.com', REMOTE_USER: 'u', REMOTE_PASSWORD: 'p', REMOTE_ROOT: '/', LOCAL_ROOT: root };
+  assert.equal(loadConfig(env).allowDelete, false);
+  assert.equal(loadConfig({ ...env, REMOTE_ALLOW_DELETE: '' }).allowDelete, false);
+  assert.equal(loadConfig({ ...env, REMOTE_ALLOW_DELETE: 'false' }).allowDelete, false);
+  assert.equal(loadConfig({ ...env, REMOTE_ALLOW_DELETE: 'TRUE' }).allowDelete, true);
+  for (const value of ['1', 'yes', 'on']) {
+    assert.throws(() => loadConfig({ ...env, REMOTE_ALLOW_DELETE: value }), /REMOTE_ALLOW_DELETE must be true or false/);
+  }
+});
+
+test('delete removes only the previewed version of one remote file', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const files = new Map([['src/old.php', Buffer.from('obsolete')], ['src/keep.php', Buffer.from('keep')], ['src/sub/x.php', Buffer.from('x')]]);
+  const fake = fakeClient(files);
+  const config = { remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 };
+  await assert.rejects(new FtpWorkspace(config, () => fake).previewDelete('src/old.php'), /deletion is disabled/);
+  const workspace = new FtpWorkspace({ ...config, allowDelete: true }, () => fake);
+
+  await assert.rejects(workspace.previewDelete('src/missing.php'), /does not exist/);
+  await assert.rejects(workspace.previewDelete('src/sub'), /not a regular file/);
+  await assert.rejects(workspace.previewDelete('.env'), /excluded/);
+  await assert.rejects(workspace.delete('src/old.php', '00000000-0000-4000-8000-000000000000'), /remote_preview_delete again/);
+
+  // A change after the preview stops the deletion.
+  const stale = await workspace.previewDelete('src/old.php');
+  assert.deepEqual(stale, { path: 'src/old.php', sha256: hash('obsolete'), bytes: 8, deleteToken: stale.deleteToken });
+  files.set('src/old.php', Buffer.from('edited!!'));
+  await assert.rejects(workspace.delete('src/old.php', stale.deleteToken), /Remote file changed since the preview/);
+  assert.ok(files.has('src/old.php'));
+
+  // A token is single-use and bound to its path.
+  const preview = await workspace.previewDelete('src/old.php');
+  await assert.rejects(workspace.delete('src/keep.php', preview.deleteToken), /remote_preview_delete again/);
+  const again = await workspace.previewDelete('src/old.php');
+  assert.deepEqual(await workspace.delete('src/old.php', again.deleteToken), { path: 'src/old.php', status: 'deleted', sha256: hash('edited!!'), bytes: 8 });
+  assert.deepEqual([...files.keys()].sort(), ['src/keep.php', 'src/sub/x.php']);
+  await assert.rejects(workspace.delete('src/old.php', again.deleteToken), /remote_preview_delete again/);
+});
+
+test('delete reports a file that is still present afterwards', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const files = new Map([['a.txt', Buffer.from('a')]]);
+  const fake = fakeClient(files);
+  fake.remove = async () => {};
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024, allowDelete: true }, () => fake);
+  const preview = await workspace.previewDelete('a.txt');
+  await assert.rejects(workspace.delete('a.txt', preview.deleteToken), /still present after the delete/);
+});

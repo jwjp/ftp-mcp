@@ -52,3 +52,24 @@ for (const mode of ['legacy', 'auto']) {
     }
   });
 }
+
+test('delete tools are registered only when REMOTE_ALLOW_DELETE is true', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-protocol-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverFile],
+    env: { REMOTE_PROTOCOL: 'ftps', REMOTE_HOST: '127.0.0.1', REMOTE_USER: 'test', REMOTE_PASSWORD: 'test', REMOTE_ROOT: '/', LOCAL_ROOT: root, REMOTE_ALLOW_DELETE: 'true' }
+  });
+  const client = new Client({ name: 'ftp-workspace-test', version: '1.0.0' });
+  try {
+    await client.connect(transport);
+    const tools = await client.listTools();
+    assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_delete', 'remote_download', 'remote_list', 'remote_preview_delete', 'remote_preview_upload', 'remote_upload']);
+    const remove = tools.tools.find(tool => tool.name === 'remote_delete');
+    assert.equal(remove.annotations.destructiveHint, true);
+    assert.match(client.getInstructions(), /remote_preview_delete/);
+  } finally {
+    await client.close();
+  }
+});

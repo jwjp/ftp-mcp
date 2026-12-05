@@ -229,6 +229,7 @@ def run(protocol, cli=""):
         private = os.name != "nt"
         if private:
             target.chmod(0o600)
+        (remote / "obsolete.txt").write_bytes(b"remove me")
         inventory = remote / "inventory"
         inventory.mkdir()
         for index in range(201):
@@ -248,7 +249,7 @@ def run(protocol, cli=""):
             assert sorted(item.name for item in remote.iterdir()) == ["inventory", "new", "target.txt"]
             assert [item.name for item in (remote / "new").iterdir()] == ["deep"]
             assert (remote / "new" / "deep" / "fresh.txt").read_bytes() == b"in a new directory"
-    print(f"{protocol}: verified transfer, clean replacement, and new directories", flush=True)
+    print(f"{protocol}: verified transfer, clean replacement, new directories, and deletion", flush=True)
 
 
 def main():
