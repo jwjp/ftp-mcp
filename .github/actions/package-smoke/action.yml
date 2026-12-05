@@ -1,0 +1,32 @@
+name: Verify the npm package
+description: Pack and install the npm package, then verify transfers through its CLI.
+outputs:
+  archive:
+    description: Absolute path of the tarball that passed the transfer checks.
+    value: ${{ steps.pack.outputs.archive }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.14'
+        cache: pip
+        cache-dependency-path: integration/requirements.txt
+    - run: python -m pip install -r integration/requirements.txt
+      shell: bash
+    - name: Pack npm tarball
+      id: pack
+      shell: pwsh
+      run: |
+        $packageDir = Join-Path $env:RUNNER_TEMP ('ftp-mcp-package-' + [guid]::NewGuid())
+        New-Item -ItemType Directory -Path $packageDir | Out-Null
+        npm pack --pack-destination $packageDir
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $archives = @(Get-ChildItem -LiteralPath $packageDir -Filter '*.tgz' -File)
+        if ($archives.Count -ne 1) { throw 'Expected exactly one npm tarball.' }
+        "archive=$($archives[0].FullName)" >> $env:GITHUB_OUTPUT
+    - name: Verify installed CLI over FTP, FTPS, and SFTP
+      shell: bash
+      env:
+        ARCHIVE: ${{ steps.pack.outputs.archive }}
+      run: python integration/run.py --package "$ARCHIVE"

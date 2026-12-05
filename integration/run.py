@@ -1,14 +1,16 @@
 """Exercise the MCP CLI against ephemeral FTP and SSH servers on loopback."""
 
+import argparse
 import base64
 import hashlib
 import logging
 import os
+import shutil
 import socket
 import struct
 import subprocess
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from ipaddress import IPv4Address
@@ -186,7 +188,7 @@ def serve_sftp(remote):
         yield listener.getsockname()[1], str(key_file), fingerprint, ""
 
 
-def run(protocol):
+def run(protocol, cli=""):
     with tempfile.TemporaryDirectory(prefix="ftp-mcp-integration-") as directory:
         root = Path(directory).resolve()
         remote, local = root / "remote", root / "local"
@@ -204,7 +206,7 @@ def run(protocol):
         fixture = serve_sftp(remote) if protocol == "sftp" else serve_ftp(protocol, remote)
         with fixture as (port, key, fingerprint, cert):
             subprocess.run(
-                ["node", str(DRIVER), protocol, str(port), str(local), key, fingerprint, cert],
+                ["node", str(DRIVER), protocol, str(port), str(local), key, fingerprint, cert, cli],
                 check=True,
                 timeout=45,
             )
@@ -213,7 +215,27 @@ def run(protocol):
     print(f"{protocol}: verified transfer and clean replacement", flush=True)
 
 
-if __name__ == "__main__":
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--package", type=Path, help="Install and test this npm tarball in a temporary directory.")
+    args = parser.parse_args()
     logging.basicConfig(level=logging.ERROR)
-    for mode in ("ftp", "ftps", "ftps-implicit", "sftp"):
-        run(mode)
+    with ExitStack() as stack:
+        cli = ""
+        if args.package:
+            archive = args.package.resolve()
+            if not archive.is_file():
+                parser.error("--package must point to an npm tarball file")
+            install = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ftp-mcp-package-")))
+            npm = shutil.which("npm")
+            if not npm:
+                parser.error("npm is required with --package")
+            subprocess.run([npm, "install", "--no-audit", "--no-fund", str(archive)], cwd=install, check=True, timeout=120)
+            executable = "ftp-workspace-mcp.cmd" if os.name == "nt" else "ftp-workspace-mcp"
+            cli = str(install / "node_modules" / ".bin" / executable)
+        for mode in ("ftp", "ftps", "ftps-implicit", "sftp"):
+            run(mode, cli)
+
+
+if __name__ == "__main__":
+    main()

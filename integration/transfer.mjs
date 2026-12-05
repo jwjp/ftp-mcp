@@ -6,14 +6,14 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
-const [protocol, port, localRoot, key = '', fingerprint = '', ca = ''] = process.argv.slice(2);
+const [protocol, port, localRoot, key = '', fingerprint = '', ca = '', cli = ''] = process.argv.slice(2);
 const serverFile = fileURLToPath(new URL('../src/server.js', import.meta.url));
 
 async function withClient(overrides, action) {
   const client = new Client({ name: 'transfer-integration', version: '1.0.0' });
   const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [serverFile],
+    command: cli || process.execPath,
+    args: cli ? [] : [serverFile],
     env: {
       REMOTE_PROTOCOL: protocol,
       REMOTE_HOST: '127.0.0.1',
