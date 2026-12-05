@@ -350,10 +350,14 @@ test('configuration treats empty and blank values as unset', async t => {
 });
 
 test('excludes credential stores and agent configuration', () => {
-  for (const bad of ['.ssh/id_ed25519', 'home/.netrc', '.git-credentials', 'admin/.htpasswd', '.claude/settings.json', 'sub/.codex/config.toml', '.CLAUDE/settings.local.json']) {
+  for (const bad of [
+    '.ssh/id_ed25519', 'home/.netrc', '.git-credentials', 'admin/.htpasswd', '.npmrc', 'app/.pypirc', '.pgpass',
+    '.claude/settings.json', 'sub/.codex/config.toml', '.CLAUDE/settings.local.json',
+    '.vscode/mcp.json', '.vscode/tasks.json', '.cursor/mcp.json', '.gemini/settings.json', '.hg/hgrc'
+  ]) {
     assert.throws(() => safePath(bad), /excluded/);
   }
-  assert.equal(safePath('docs/claude.md'), 'docs/claude.md');
+  for (const good of ['docs/claude.md', 'src/vscode.js', 'cursor.php', 'npmrc.example']) assert.equal(safePath(good), good);
 });
 
 test('list pages through allowed entries in name order', async t => {

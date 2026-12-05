@@ -1,12 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-// Version control, secrets, dependency trees, and agent or MCP configuration
-// that a downloaded file could use to run commands on this machine.
+// Version control, secrets, dependency trees, and agent, editor, or MCP
+// configuration that a downloaded file could use to run commands on this
+// machine. Mercurial's .hg/hgrc can define hooks that run commands.
 const DEFAULT_EXCLUDES = [
-  '.git', '.env', 'node_modules', 'vendor',
-  '.ssh', '.netrc', '.git-credentials', '.htpasswd',
-  '.mcp.json', '.claude', '.codex'
+  '.git', '.hg', '.env', 'node_modules', 'vendor',
+  '.ssh', '.netrc', '.git-credentials', '.htpasswd', '.npmrc', '.pypirc', '.pgpass',
+  '.mcp.json', '.claude', '.codex', '.cursor', '.gemini', '.vscode'
 ];
 const TRANSFER_TEMP = /^\.mcp-(?:upload|backup|download)-[0-9a-f-]{36}\.tmp$/iu;
 
