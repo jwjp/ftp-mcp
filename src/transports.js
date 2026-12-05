@@ -28,7 +28,7 @@ export class FtpTransport {
   }
   async list(relative) { return this.client.list(relative); }
   async downloadTo(local, relative) { await this.client.downloadTo(local, relative); }
-  async uploadFrom(data, relative) { await this.client.uploadFrom(Readable.from([data]), relative); }
+  async uploadFrom(source, relative) { await this.client.uploadFrom(source, relative); }
   async rename(from, to, replace) {
     if (!replace) {
       await this.client.rename(from, to);
@@ -67,8 +67,6 @@ export class FtpTransport {
   async remove(relative) { await this.client.remove(relative); }
   async close() { this.client.close(); }
 }
-
-const TRANSFER_CHUNK = 64 * 1024;
 
 export class SftpTransport {
   #timeoutError = null;
@@ -140,32 +138,38 @@ export class SftpTransport {
     }));
   }
   async downloadTo(local, relative) {
-    await this.#run('download', async progress => {
-      const counted = new Transform({ transform(chunk, _encoding, callback) { progress(); callback(null, chunk); } });
-      const delivered = pipeline(counted, local);
-      let failure;
-      try { await this.client.get(this.remote(relative), counted); }
-      catch (error) {
-        failure = error;
-        counted.destroy(error);
-      }
-      // A sink error, such as the byte limit, is the cause; prefer it to the
-      // client's report of the aborted read.
-      await delivered;
-      if (failure) throw failure;
-    });
+    let counted;
+    try {
+      await this.#run('download', async progress => {
+        counted = new Transform({ transform(chunk, _encoding, callback) { progress(); callback(null, chunk); } });
+        const delivered = pipeline(counted, local);
+        const received = Promise.resolve().then(() => this.client.get(this.remote(relative), counted)).catch(error => {
+          counted.destroy(error);
+          throw local.errored ?? error;
+        });
+        await Promise.all([delivered, received]);
+      });
+    } finally {
+      counted?.destroy();
+    }
   }
-  async uploadFrom(data, relative) {
-    await this.#run('upload', progress => {
-      // Feed the buffer in chunks so each one the server accepts counts as progress.
-      const source = Readable.from((function* () {
-        for (let offset = 0; offset < data.length; offset += TRANSFER_CHUNK) {
-          progress();
-          yield data.subarray(offset, offset + TRANSFER_CHUNK);
-        }
-      })(), { objectMode: false });
-      return this.client.put(source, this.remote(relative));
-    });
+  async uploadFrom(source, relative) {
+    let counted;
+    try {
+      await this.#run('upload', progress => {
+        counted = Readable.from((async function* () {
+          for await (const chunk of source) {
+            progress();
+            yield chunk;
+          }
+        })(), { objectMode: false });
+        return this.client.put(counted, this.remote(relative));
+      });
+    } catch (error) {
+      throw source.errored ?? error;
+    } finally {
+      counted?.destroy();
+    }
   }
   async rename(from, to, replace) {
     const source = this.remote(from);

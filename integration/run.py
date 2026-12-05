@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Event, Thread
@@ -107,6 +108,13 @@ class SftpServer(ssh.SFTPServer):
         return struct.unpack(">I", data[:4])[0]
 
 
+class StalledReadHandle(ssh.SFTPHandle):
+    def read(self, offset, length):
+        if offset:
+            Event().wait(5)
+        return super().read(offset, length)
+
+
 class SftpFiles(ssh.SFTPServerInterface):
     def __init__(self, server, root):
         super().__init__(server)
@@ -128,7 +136,9 @@ class SftpFiles(ssh.SFTPServerInterface):
 
     def open(self, name, flags, attr):
         if name == "/inventory/item-0.txt":
-            Event().wait(5)
+            handle = StalledReadHandle(flags)
+            handle.readfile = BytesIO(self.file(name).read_bytes())
+            return handle
         handle = ssh.SFTPHandle(flags)
         descriptor = os.open(self.file(name), flags | getattr(os, "O_BINARY", 0), 0o600)
         handle.readfile = handle.writefile = os.fdopen(descriptor, "wb" if flags & os.O_WRONLY else "rb")
@@ -183,11 +193,14 @@ def run(protocol):
         remote.mkdir()
         local.mkdir()
         target = remote / "target.txt"
-        target.write_text("original", encoding="utf-8")
+        original = bytes(range(256)) * 1024
+        target.write_bytes(original)
         inventory = remote / "inventory"
         inventory.mkdir()
         for index in range(201):
             (inventory / f"item-{index}.txt").touch()
+        if protocol == "sftp":
+            (inventory / "item-0.txt").write_bytes(b"x" * 192 * 1024)
         fixture = serve_sftp(remote) if protocol == "sftp" else serve_ftp(protocol, remote)
         with fixture as (port, key, fingerprint, cert):
             subprocess.run(
@@ -195,7 +208,7 @@ def run(protocol):
                 check=True,
                 timeout=45,
             )
-            assert target.read_text(encoding="utf-8") == "replacement"
+            assert target.read_bytes() == original[:65536] + bytes(range(255, -1, -1)) * 768
             assert sorted(item.name for item in remote.iterdir()) == ["inventory", "target.txt"]
     print(f"{protocol}: verified transfer and clean replacement", flush=True)
 
