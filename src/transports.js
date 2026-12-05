@@ -2,9 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { isIP } from 'node:net';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { Client as FtpClient, FileType } from 'basic-ftp';
 import SftpClient from 'ssh2-sftp-client';
+import { DEFAULT_SFTP_TIMEOUT_MS } from './config.js';
 import { UserError } from './paths.js';
 
 export class FtpTransport {
@@ -20,9 +22,13 @@ export class FtpTransport {
     });
   }
   async cd(root) { await this.client.cd(root); }
+  async ping() {
+    if (this.client.closed) throw new Error('FTP connection is closed.');
+    await this.client.send('NOOP');
+  }
   async list(relative) { return this.client.list(relative); }
   async downloadTo(local, relative) { await this.client.downloadTo(local, relative); }
-  async uploadFrom(data, relative) { await this.client.uploadFrom(Readable.from([data]), relative); }
+  async uploadFrom(source, relative) { await this.client.uploadFrom(source, relative); }
   async rename(from, to, replace) {
     if (!replace) {
       await this.client.rename(from, to);
@@ -40,8 +46,20 @@ export class FtpTransport {
     try {
       await this.client.rename(from, to);
     } catch (error) {
-      try { await this.client.rename(backup, to); }
-      catch { throw new UserError(`Upload replacement failed; original may remain at ${backup}.`); }
+      let targetPresent;
+      try {
+        const destination = path.posix.basename(to).toLowerCase();
+        const entries = await this.client.list(parent);
+        // The rename reply may have been lost, or another writer may have
+        // created the target. Preserve both files if the target is present.
+        targetPresent = entries.some(entry => entry.name.toLowerCase() === destination);
+        if (!targetPresent) await this.client.rename(backup, to);
+      } catch {
+        throw new UserError(`Upload replacement failed; inspect ${to} and ${backup} before retrying.`, { cause: error });
+      }
+      if (targetPresent) {
+        throw new UserError(`Upload replacement could not be confirmed; inspect ${to} and ${backup} before retrying.`, { cause: error });
+      }
       throw error;
     }
     return backup;
@@ -51,15 +69,47 @@ export class FtpTransport {
 }
 
 export class SftpTransport {
-  constructor(config, client = new SftpClient()) {
+  #timeoutError = null;
+
+  constructor(config, client = new SftpClient('ftp-workspace-mcp', { error() {}, end() {}, close() {} })) {
     this.config = config;
     this.client = client;
     this.root = null;
   }
+
+  // The timeout measures inactivity. A transfer passes `progress` a callback
+  // to call for each chunk, so a large file that keeps moving is not cut off
+  // while a stalled request still is.
+  async #run(operation, action) {
+    if (this.#timeoutError) throw this.#timeoutError;
+    const timeoutMs = this.config.sftpTimeoutMs ?? DEFAULT_SFTP_TIMEOUT_MS;
+    let timer;
+    let settled = false;
+    let expire;
+    const deadline = new Promise((_, reject) => { expire = reject; });
+    const progress = () => {
+      if (settled) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        this.#timeoutError = new UserError(`SFTP ${operation} timed out after ${timeoutMs} ms without progress. The connection was closed.`);
+        expire(this.#timeoutError);
+        // ssh2-sftp-client.end() waits for the close event. Destroy the
+        // underlying SSH connection so a stalled request cannot keep it open.
+        this.client.client.destroy();
+      }, timeoutMs);
+    };
+    progress();
+    try { return await Promise.race([deadline, action(progress)]); }
+    finally {
+      settled = true;
+      clearTimeout(timer);
+    }
+  }
+
   async access() {
     const config = {
       host: this.config.host, port: this.config.port, username: this.config.user,
-      readyTimeout: 30_000,
+      readyTimeout: this.config.sftpTimeoutMs ?? DEFAULT_SFTP_TIMEOUT_MS,
       hostVerifier: key => createHash('sha256').update(key).digest('base64').replace(/=+$/u, '') === this.config.sftpHostKeySha256
     };
     if (this.config.password) config.password = this.config.password;
@@ -67,44 +117,80 @@ export class SftpTransport {
       config.privateKey = await fs.readFile(this.config.sftpPrivateKeyFile);
       if (this.config.sftpPassphrase) config.passphrase = this.config.sftpPassphrase;
     }
-    await this.client.connect(config);
+    await this.#run('connection', () => this.client.connect(config));
   }
   async cd(root) {
-    if (await this.client.exists(root) !== 'd') throw new UserError('Remote root is not a directory.');
+    if (await this.#run('root check', () => this.client.exists(root)) !== 'd') throw new UserError('Remote root is not a directory.');
     this.root = root;
   }
+  async ping() { await this.#run('keepalive check', () => this.client.cwd()); }
   remote(relative) {
     if (!this.root) throw new Error('SFTP root is not set.');
     return path.posix.join(this.root, relative);
   }
   async list(relative) {
-    return (await this.client.list(this.remote(relative))).map(item => ({
+    const entries = await this.#run('listing', () => this.client.list(this.remote(relative)));
+    return entries.map(item => ({
       name: item.name,
       type: item.type === 'd' ? FileType.Directory : item.type === '-' ? FileType.File : FileType.SymbolicLink,
       size: item.size,
       modifiedAt: item.modifyTime ? new Date(item.modifyTime) : undefined
     }));
   }
-  async downloadTo(local, relative) { await this.client.get(this.remote(relative), local); }
-  async uploadFrom(data, relative) { await this.client.put(data, this.remote(relative)); }
+  async downloadTo(local, relative) {
+    let counted;
+    try {
+      await this.#run('download', async progress => {
+        counted = new Transform({ transform(chunk, _encoding, callback) { progress(); callback(null, chunk); } });
+        const delivered = pipeline(counted, local);
+        const received = Promise.resolve().then(() => this.client.get(this.remote(relative), counted)).catch(error => {
+          counted.destroy(error);
+          throw local.errored ?? error;
+        });
+        await Promise.all([delivered, received]);
+      });
+    } finally {
+      counted?.destroy();
+    }
+  }
+  async uploadFrom(source, relative) {
+    let counted;
+    try {
+      await this.#run('upload', progress => {
+        counted = Readable.from((async function* () {
+          for await (const chunk of source) {
+            progress();
+            yield chunk;
+          }
+        })(), { objectMode: false });
+        return this.client.put(counted, this.remote(relative));
+      });
+    } catch (error) {
+      throw source.errored ?? error;
+    } finally {
+      counted?.destroy();
+    }
+  }
   async rename(from, to, replace) {
     const source = this.remote(from);
     const target = this.remote(to);
-    if (replace) {
-      try { await this.client.posixRename(source, target); }
-      catch (error) {
-        if (error?.code === 8 || error?.message === 'Server does not support this extended request') {
-          throw new UserError('SFTP server lacks posix-rename@openssh.com support required to replace an existing file.');
-        }
-        throw error;
+    try {
+      await this.#run('rename', () => replace ? this.client.posixRename(source, target) : this.client.rename(source, target));
+    } catch (error) {
+      if (error === this.#timeoutError) {
+        throw new UserError(`${error.message} Inspect ${to} before retrying because the rename may have completed.`, { cause: error });
       }
-    } else {
-      await this.client.rename(source, target);
+      if (replace && (error?.code === 8 || error?.message === 'Server does not support this extended request')) {
+        throw new UserError('SFTP server lacks posix-rename@openssh.com support required to replace an existing file.');
+      }
+      throw error;
     }
     return null;
   }
-  async remove(relative) { await this.client.delete(this.remote(relative), true); }
-  async close() { await this.client.end(); }
+  async remove(relative) { await this.#run('cleanup', () => this.client.delete(this.remote(relative), true)); }
+  async close() {
+    if (!this.#timeoutError) await this.#run('disconnect', () => this.client.end());
+  }
 }
 
 export function createTransport(config) {

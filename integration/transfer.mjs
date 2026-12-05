@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,6 +43,24 @@ if (protocol !== 'ftp') {
   });
 }
 
+if (protocol === 'sftp') {
+  await withClient({ SFTP_TIMEOUT_MS: '2000' }, async call => {
+    const inventory = path.join(localRoot, 'inventory');
+    await fs.mkdir(inventory);
+    const existing = path.join(inventory, 'item-0.txt');
+    await fs.writeFile(existing, 'keep local');
+    const expectedLocalSha256 = createHash('sha256').update('keep local').digest('hex');
+    const stalled = await call('remote_download', { path: 'inventory/item-0.txt', expectedLocalSha256 });
+    assert.equal(stalled.isError, true);
+    assert.match(stalled.content[0].text, /SFTP download timed out after 2000 ms/);
+    assert.equal(await fs.readFile(existing, 'utf8'), 'keep local');
+    assert.deepEqual(await fs.readdir(inventory), ['item-0.txt']);
+    const next = await call('remote_download', { path: 'inventory/item-1.txt' });
+    assert.ok(!next.isError, next.content[0]?.text);
+    assert.equal(JSON.parse(next.content[0].text).status, 'downloaded');
+  });
+}
+
 await withClient(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}, async call => {
   async function invoke(name, args) {
     const result = await call(name, args);
@@ -55,14 +74,29 @@ await withClient(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}, async call => {
   const inventory = await invoke('remote_list', { path: 'inventory' });
   assert.equal(inventory.truncated, true);
   assert.equal(inventory.entries.length, 200);
-  assert.equal((await invoke('remote_download', { path: name })).status, 'downloaded');
+  const lastPage = await invoke('remote_list', { path: 'inventory', cursor: inventory.nextCursor });
+  assert.deepEqual(lastPage.entries.map(entry => entry.name), ['item-99.txt']);
+  assert.equal(lastPage.truncated, false);
+  assert.equal(lastPage.nextCursor, null);
+  const ascending = Buffer.from(Array.from({ length: 256 }, (_, index) => index));
+  const descending = Buffer.from(ascending).reverse();
+  const original = Buffer.alloc(256 * 1024, ascending);
+  const replacement = Buffer.alloc(original.length, descending);
+  original.copy(replacement, 0, 0, 64 * 1024);
+  const hash = data => createHash('sha256').update(data).digest('hex');
+  const download = await invoke('remote_download', { path: name });
+  assert.equal(download.status, 'downloaded');
+  assert.equal(download.bytes, original.length);
+  assert.equal(download.sha256, hash(original));
   const localFile = path.join(localRoot, name);
-  assert.equal(await fs.readFile(localFile, 'utf8'), 'original');
-  await fs.writeFile(localFile, 'replacement');
+  assert.equal(hash(await fs.readFile(localFile)), hash(original));
+  await fs.writeFile(localFile, replacement);
   const preview = await invoke('remote_preview_upload', { path: name });
   assert.equal(preview.changed, true);
   const upload = await invoke('remote_upload', { path: name, uploadToken: preview.uploadToken });
   assert.equal(upload.status, 'uploaded');
   assert.equal(upload.sha256, preview.localSha256);
+  assert.equal(upload.sha256, hash(replacement));
+  assert.equal(upload.bytes, replacement.length);
   assert.equal(upload.warning, undefined);
 });

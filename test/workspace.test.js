@@ -15,7 +15,7 @@ const hash = data => createHash('sha256').update(data).digest('hex');
 
 function fakeClient(files) {
   return {
-    async access() {}, async cd() {}, close() {},
+    async access() {}, async cd() {}, async ping() {}, close() {},
     async list(dir) {
       const prefix = dir === '.' ? '' : `${dir}/`;
       const entries = new Map();
@@ -29,7 +29,7 @@ function fakeClient(files) {
       return [...entries.values()];
     },
     async downloadTo(target, name) { target.end(files.get(name)); await once(target, 'finish'); },
-    async uploadFrom(source, name) { files.set(name, Buffer.from(source)); },
+    async uploadFrom(source, name) { files.set(name, Buffer.concat(await source.toArray())); },
     async rename(from, to) { files.set(to, files.get(from)); files.delete(from); },
     async remove(name) { files.delete(name); }
   };
@@ -137,9 +137,54 @@ test('download enforces the byte cap even when the remote listing understates si
   const fake = fakeClient(files);
   const listed = fake.list;
   fake.list = async dir => (await listed(dir)).map(item => ({ ...item, size: 1 }));
+  fake.downloadTo = async (target, name) => {
+    const data = files.get(name);
+    const done = once(target, 'finish');
+    target.write(data.subarray(0, 512));
+    target.end(data.subarray(512));
+    await done;
+  };
+  await fs.writeFile(path.join(root, 'too-big.txt'), 'local');
   const workspace = new FtpWorkspace({ host: 'example', port: 21, user: 'u', password: 'p', secure: false, remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
-  await assert.rejects(workspace.download('too-big.txt'), /REMOTE_MAX_FILE_BYTES/);
-  await assert.rejects(fs.stat(path.join(root, 'too-big.txt')), { code: 'ENOENT' });
+  await assert.rejects(workspace.download('too-big.txt', hash('local')), /REMOTE_MAX_FILE_BYTES/);
+  assert.equal(await fs.readFile(path.join(root, 'too-big.txt'), 'utf8'), 'local');
+  assert.deepEqual(await fs.readdir(root), ['too-big.txt']);
+});
+
+test('streamed upload rejects a local file that grows past the limit after its initial check', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const file = path.join(root, 'target.txt');
+  await fs.writeFile(file, 'replacement');
+  const files = new Map([['target.txt', Buffer.from('original')]]);
+  const fake = fakeClient(files);
+  fake.uploadFrom = async (source, name) => {
+    files.set(name, Buffer.alloc(0));
+    await fs.appendFile(file, Buffer.alloc(1024));
+    for await (const chunk of source) files.set(name, chunk);
+  };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  const preview = await workspace.previewUpload('target.txt');
+  await assert.rejects(workspace.upload('target.txt', preview.uploadToken), /REMOTE_MAX_FILE_BYTES/);
+  assert.deepEqual([...files], [['target.txt', Buffer.from('original')]]);
+});
+
+test('a short remote transfer preserves the original and removes the partial download', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const file = path.join(root, 'target.txt');
+  await fs.writeFile(file, 'local');
+  const files = new Map([['target.txt', Buffer.from('complete remote file')]]);
+  const client = fakeClient(files);
+  client.downloadTo = async target => {
+    const done = once(target, 'finish');
+    target.end('short');
+    await done;
+  };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => client);
+  await assert.rejects(workspace.download('target.txt', hash('local')), /Remote transfer ended before the listed file size/);
+  assert.equal(await fs.readFile(file, 'utf8'), 'local');
+  assert.deepEqual(await fs.readdir(root), ['target.txt']);
 });
 
 test('failed staged replacement leaves original remote bytes intact and cleans the stage', async t => {
@@ -215,6 +260,7 @@ test('failed FTP replacement reports recovery paths even if rollback and cleanup
     const fake = fakeClient(files);
     const rename = fake.rename;
     const transport = new FtpTransport({}, {
+      list: fake.list,
       async rename(from, to) {
         if (to === 'a.php') throw new Error('rename refused');
         await rename(from, to);
@@ -259,6 +305,19 @@ test('configuration requires an existing local root and validates FTP mode', asy
   assert.equal(loadConfig({ ...env, FTP_HOST: '::1' }).host, '::1');
 });
 
+test('configuration treats empty values as unset', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // An MCP client leaves "" behind for an unset ${VAR} reference.
+  const env = { FTP_HOST: 'example.com', FTP_USER: 'u', FTP_PASS: 'p', FTP_REMOTE_ROOT: '/project', FTP_LOCAL_ROOT: root, FTP_SECURE: 'false' };
+  const blank = loadConfig({ ...env, REMOTE_HOST: '', REMOTE_PASSWORD: '', REMOTE_PORT: '', REMOTE_PROTOCOL: '' });
+  assert.equal(blank.host, 'example.com');
+  assert.equal(blank.password, 'p');
+  assert.equal(blank.port, 21);
+  assert.equal(blank.protocol, 'ftp');
+  assert.throws(() => loadConfig({ ...env, FTP_HOST: '', REMOTE_HOST: '' }), /Missing REMOTE_HOST/);
+});
+
 test('excludes credential stores and agent configuration', () => {
   for (const bad of ['.ssh/id_ed25519', 'home/.netrc', '.git-credentials', 'admin/.htpasswd', '.claude/settings.json', 'sub/.codex/config.toml', '.CLAUDE/settings.local.json']) {
     assert.throws(() => safePath(bad), /excluded/);
@@ -266,7 +325,7 @@ test('excludes credential stores and agent configuration', () => {
   assert.equal(safePath('docs/claude.md'), 'docs/claude.md');
 });
 
-test('list reports when entries beyond the limit are hidden', async t => {
+test('list pages through allowed entries in name order', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const config = { remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 };
@@ -276,7 +335,30 @@ test('list reports when entries beyond the limit are hidden', async t => {
   assert.equal(full.truncated, false);
   const over = await new FtpWorkspace(config, () => fakeClient(new Map([...make(200), ['.env', Buffer.from('x')]]))).list();
   assert.equal(over.truncated, false, 'excluded entries do not count toward the limit');
-  const more = await new FtpWorkspace(config, () => fakeClient(make(201))).list();
+  const files = make(201);
+  const workspace = new FtpWorkspace(config, () => fakeClient(files));
+  const more = await workspace.list();
   assert.equal(more.entries.length, 200);
   assert.equal(more.truncated, true);
+  assert.equal(more.nextCursor, more.entries.at(-1).name);
+  const expected = [...files.keys()].sort();
+  assert.deepEqual(more.entries.map(entry => entry.name), expected.slice(0, 200));
+  files.delete(more.nextCursor);
+  files.set('before-cursor.txt', Buffer.from('new'));
+  const last = await workspace.list('', more.nextCursor);
+  assert.deepEqual(last.entries.map(entry => entry.name), expected.slice(200));
+  assert.equal(last.truncated, false);
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual(await workspace.list('', expected.at(-1)), { entries: [], truncated: false, nextCursor: null });
+});
+
+test('an acknowledged download of identical content reports unchanged and leaves no temporary file', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const data = Buffer.alloc(200 * 1024, 3);
+  await fs.writeFile(path.join(root, 'same.bin'), data);
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 * 1024 }, () => fakeClient(new Map([['same.bin', data]])));
+  const result = await workspace.download('same.bin', hash(data));
+  assert.deepEqual(result, { path: 'same.bin', status: 'unchanged', sha256: hash(data), bytes: data.length });
+  assert.deepEqual(await fs.readdir(root), ['same.bin']);
 });

@@ -41,10 +41,10 @@ export function createServer(workspace) {
     instructions: 'Use relative paths beneath the configured roots. List or download only needed files. Call remote_preview_upload before remote_upload. There are no delete or recursive sync tools.'
   });
   server.registerTool('remote_list', {
-    description: `List up to ${LIST_LIMIT} allowed entries in one remote directory. Use an empty path for the configured root. truncated is true when more entries exist.`,
-    inputSchema: z.object({ path: relativeInput.default('') }),
+    description: `List up to ${LIST_LIMIT} allowed entries in one remote directory, sorted by name. Use an empty path for the configured root. If truncated is true, pass nextCursor as cursor with the same path.`,
+    inputSchema: z.object({ path: relativeInput.default(''), cursor: relativeInput.optional() }),
     annotations: { readOnlyHint: true }
-  }, tool('remote_list', workspace, ({ path }) => workspace.list(path)));
+  }, tool('remote_list', workspace, ({ path, cursor }) => workspace.list(path, cursor)));
   server.registerTool('remote_download', {
     description: 'Download one remote file into the configured local root. Existing differing files require their current SHA-256 as expectedLocalSha256.',
     inputSchema: z.object({ path: relativeInput, expectedLocalSha256: z.string().regex(/^[a-f0-9]{64}$/).optional() }),
@@ -68,6 +68,9 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync.native(import
     const config = loadConfig();
     for (const warning of config.warnings) console.error(`[ftp-workspace-mcp] Warning: ${warning}`);
     const workspace = new FtpWorkspace(config);
+    // The client closes stdin to end the session. Close the idle remote
+    // connection then, or its socket would keep the process running.
+    for (const event of ['end', 'close']) process.stdin.once(event, () => { workspace.close(); });
     await serveStdio(() => createServer(workspace));
   } catch (error) {
     console.error(error instanceof UserError ? error.message : 'Failed to start remote MCP server.');

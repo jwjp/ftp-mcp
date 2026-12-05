@@ -34,6 +34,9 @@ for (const mode of ['legacy', 'auto']) {
       await client.connect(transport);
       const tools = await client.listTools();
       assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_download', 'remote_list', 'remote_preview_upload', 'remote_upload']);
+      const list = tools.tools.find(tool => tool.name === 'remote_list');
+      assert.deepEqual(Object.keys(list.inputSchema.properties).sort(), ['cursor', 'path']);
+      assert.ok(!list.inputSchema.required?.includes('cursor'), 'cursor must be optional');
       const blocked = await client.callTool({ name: 'remote_download', arguments: { path: '../secret' } });
       assert.equal(blocked.isError, true);
       assert.match(blocked.content[0].text, /relative POSIX|parent/i);

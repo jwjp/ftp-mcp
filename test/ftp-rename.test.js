@@ -4,6 +4,7 @@ import { FtpTransport } from '../src/transports.js';
 
 function rejectingOverwrite(files, { failStage = false } = {}) {
   return {
+    async list() { return [...files.keys()].map(name => ({ name })); },
     async rename(from, to) {
       if (!files.has(from)) throw new Error('missing source');
       if (files.has(to)) throw new Error('destination exists');
@@ -29,6 +30,28 @@ test('FTP replacement restores the original after a failed stage rename', async 
   assert.equal(files.get('target'), 'old');
   assert.equal(files.get('stage'), 'new');
   assert.equal([...files.keys()].filter(key => key.startsWith('.mcp-backup-')).length, 0);
+});
+
+test('FTP replacement preserves the target and backup when the final rename reply is lost', async () => {
+  const files = new Map([['target', 'old'], ['stage', 'new']]);
+  const client = rejectingOverwrite(files);
+  const rename = client.rename;
+  client.rename = async (from, to) => {
+    // This server permits overwriting an existing target during rename.
+    if (from.startsWith('.mcp-backup-')) files.delete(to);
+    await rename(from, to);
+    if (from === 'stage') throw new Error('reply lost');
+  };
+  const transport = new FtpTransport({}, client);
+  const upload = transport.rename('stage', 'target', true);
+  await assert.rejects(upload, error => {
+    const backup = [...files.keys()].find(name => name.startsWith('.mcp-backup-'));
+    assert.match(error.message, /could not be confirmed/);
+    assert.ok(backup && error.message.includes(backup));
+    assert.equal(files.get('target'), 'new');
+    assert.equal(files.get(backup), 'old');
+    return true;
+  });
 });
 
 test('FTPS requires a trusted certificate and sends the DNS hostname as SNI', async () => {
