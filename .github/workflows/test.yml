@@ -12,6 +12,9 @@ jobs:
         include:
           - os: ubuntu-latest
             node: 24
+          # The current LTS line, which most new installs use.
+          - os: ubuntu-latest
+            node: 26
           - os: windows-latest
             node: '22.12.0'
     runs-on: ${{ matrix.os }}
@@ -35,13 +38,14 @@ jobs:
       - run: npm test
         env:
           FTP_MCP_REQUIRE_SHORT_NAMES: ${{ runner.os == 'Windows' && '1' || '' }}
+      # Checks that do not depend on the Node.js version run once.
       - run: npm audit --omit=dev --audit-level=moderate
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.node == 24
       # Catch an invalid server.json here, not when a release publishes it.
       - uses: ./.github/actions/mcp-publisher
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.node == 24
       - run: mcp-publisher validate
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.node == 24
       - name: Verify the npm package
         uses: ./.github/actions/package-smoke
         timeout-minutes: 5
