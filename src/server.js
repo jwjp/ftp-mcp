@@ -5,7 +5,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import * as z from 'zod/v4';
 import { loadConfig } from './config.js';
 import { UserError } from './paths.js';
-import { FtpWorkspace, LIST_LIMIT } from './workspace.js';
+import { COMPARE_HASH_LIMIT, FtpWorkspace, LIST_LIMIT } from './workspace.js';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const relativeInput = z.string().max(4096);
@@ -27,6 +27,21 @@ const listOutput = z.object({
   })),
   truncated: z.boolean(),
   nextCursor: z.string().nullable()
+});
+const compareOutput = z.object({
+  path: z.string(),
+  localExists: z.boolean(),
+  remoteExists: z.boolean(),
+  entries: z.array(z.object({
+    name: z.string(),
+    type: z.enum(['directory', 'file', 'mixed']),
+    status: z.enum(['localOnly', 'remoteOnly', 'typeDiffers', 'both', 'sizeDiffers', 'sizeUnknown', 'sameSize', 'same', 'differs']),
+    localBytes: z.number().nullable(),
+    remoteBytes: z.number().nullable()
+  })),
+  truncated: z.boolean(),
+  nextCursor: z.string().nullable(),
+  hashLimited: z.boolean().optional()
 });
 const downloadOutput = z.object({
   path: z.string(),
@@ -92,7 +107,7 @@ function tool(name, workspace, fn) {
 
 export function createServer(workspace) {
   const server = new McpServer({ name: 'ftp-workspace-mcp', version }, {
-    instructions: 'Use relative paths beneath the configured roots. List or download only needed files. Call remote_preview_upload before remote_upload. '
+    instructions: 'Use relative paths beneath the configured roots. List or download only needed files; remote_compare shows which files in a directory differ. Call remote_preview_upload before remote_upload. '
       + (workspace.config?.allowDelete
         ? 'Delete a remote file only when the user asked for it: call remote_preview_delete, show the user the path, then call remote_delete. There is no recursive sync or directory deletion.'
         : 'There are no delete or recursive sync tools.')
@@ -103,6 +118,12 @@ export function createServer(workspace) {
     outputSchema: listOutput,
     annotations: { readOnlyHint: true }
   }, tool('remote_list', workspace, ({ path, cursor }) => workspace.list(path, cursor)));
+  server.registerTool('remote_compare', {
+    description: `Compare one local directory with its remote counterpart, one level deep, sorted by name, up to ${LIST_LIMIT} entries per page. Status is localOnly, remoteOnly, typeDiffers, both (directories), sizeDiffers, sizeUnknown, or sameSize. With hash true, up to ${COMPARE_HASH_LIMIT} same-size files per page are read and marked same or differs; hashLimited says some were not. Changes nothing.`,
+    inputSchema: z.object({ path: relativeInput.default(''), cursor: relativeInput.optional(), hash: z.boolean().default(false) }),
+    outputSchema: compareOutput,
+    annotations: { readOnlyHint: true }
+  }, tool('remote_compare', workspace, ({ path, cursor, hash }) => workspace.compare(path, cursor, hash)));
   server.registerTool('remote_download', {
     description: 'Download one remote file into the configured local root. Existing differing files require their current SHA-256 as expectedLocalSha256.',
     inputSchema: z.object({ path: relativeInput, expectedLocalSha256: sha256.optional() }),

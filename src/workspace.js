@@ -10,6 +10,8 @@ import { createTransport } from './transports.js';
 const CHUNK_BYTES = 64 * 1024;
 const LOCAL_HASH_CHUNK_BYTES = 1024 * 1024;
 export const LIST_LIMIT = 200;
+// Same-size file pairs hashed per remote_compare page when hash is true.
+export const COMPARE_HASH_LIMIT = 20;
 
 // Closing a connection cannot undo a completed transfer. Do not turn a
 // successful upload into a failure that prompts an unsafe retry.
@@ -181,6 +183,87 @@ export class FtpWorkspace {
         entries: page.map(item => ({ name: item.name, type: item.type === FileType.Directory ? 'directory' : 'file', size: Number.isFinite(item.size) ? item.size : null, modifiedAt: item.modifiedAt?.toISOString() ?? null })),
         truncated,
         nextCursor: truncated ? page.at(-1).name : null
+      };
+    });
+  }
+
+  // Allowed entries of one local directory, or null if it does not exist.
+  async #localEntries(relative) {
+    const directory = relative ? await localPath(this.config.localRoot, relative, this.config.extra) : await fs.realpath(this.config.localRoot);
+    let dirents;
+    try { dirents = await fs.readdir(directory, { withFileTypes: true }); }
+    catch (error) {
+      if (error.code === 'ENOENT') return null;
+      if (error.code === 'ENOTDIR') throw new UserError('Local path is not a directory.');
+      throw error;
+    }
+    const entries = new Map();
+    for (const dirent of dirents) {
+      // Symlinks and special files are never transferred, so they are not compared.
+      if (!dirent.isFile() && !dirent.isDirectory()) continue;
+      if (safeExcluded(relative, dirent.name, this.config.extra)) continue;
+      const size = dirent.isFile() ? (await fs.lstat(path.join(directory, dirent.name))).size : null;
+      entries.set(dirent.name, { type: dirent.isFile() ? 'file' : 'directory', size });
+    }
+    return entries;
+  }
+
+  // Compare one local directory with its remote counterpart, one level deep.
+  // It reads listings, and with hash also the contents of same-size files.
+  async compare(relative = '', cursor = '', hash = false) {
+    relative = safePath(relative, this.config.extra, { allowRoot: true });
+    const local = await this.#localEntries(relative);
+    return this.withClient(async client => {
+      let remote = null;
+      const found = relative ? await this.entry(client, relative) : { type: FileType.Directory };
+      if (found && found.type !== FileType.Directory) throw new UserError('Remote path is not a directory.');
+      if (found) {
+        remote = new Map();
+        for (const item of await client.list(relative || '.')) {
+          if (item.name.includes('/') || item.type === FileType.SymbolicLink || safeExcluded(relative, item.name, this.config.extra)) continue;
+          // A directory's listed size (often 4096) says nothing about its contents.
+          const directory = item.type === FileType.Directory;
+          remote.set(item.name, { type: directory ? 'directory' : 'file', size: !directory && Number.isFinite(item.size) ? item.size : null });
+        }
+      }
+      const names = [...new Set([...(local?.keys() ?? []), ...(remote?.keys() ?? [])])]
+        .filter(name => name > cursor)
+        .sort((a, b) => a < b ? -1 : Number(a > b));
+      const page = names.slice(0, LIST_LIMIT);
+      const truncated = names.length > LIST_LIMIT;
+      let hashed = 0;
+      let hashLimited = false;
+      const entries = [];
+      for (const name of page) {
+        const mine = local?.get(name);
+        const theirs = remote?.get(name);
+        const entry = { name, type: (mine ?? theirs).type, status: null, localBytes: mine?.size ?? null, remoteBytes: theirs?.size ?? null };
+        if (!theirs) entry.status = 'localOnly';
+        else if (!mine) entry.status = 'remoteOnly';
+        else if (mine.type !== theirs.type) { entry.type = 'mixed'; entry.status = 'typeDiffers'; }
+        else if (mine.type === 'directory') entry.status = 'both';
+        else if (theirs.size === null || mine.size !== theirs.size) entry.status = theirs.size === null ? 'sizeUnknown' : 'sizeDiffers';
+        else entry.status = 'sameSize';
+        if (hash && entry.status === 'sameSize' && mine.size <= this.config.maxBytes) {
+          if (hashed < COMPARE_HASH_LIMIT) {
+            hashed++;
+            const child = relative ? `${relative}/${name}` : name;
+            const [localFile, remoteFile] = [await this.localFile(child), await this.readRemote(client, child)];
+            entry.status = localFile.sha256 === remoteFile?.sha256 ? 'same' : 'differs';
+          } else {
+            hashLimited = true;
+          }
+        }
+        entries.push(entry);
+      }
+      return {
+        path: relative,
+        localExists: local !== null,
+        remoteExists: remote !== null,
+        entries,
+        truncated,
+        nextCursor: truncated ? page.at(-1) : null,
+        ...(hash ? { hashLimited } : {})
       };
     });
   }
