@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { isIP } from 'node:net';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { Client as FtpClient, FileType } from 'basic-ftp';
 import SftpClient from 'ssh2-sftp-client';
 import { DEFAULT_SFTP_TIMEOUT_MS } from './config.js';
@@ -67,6 +68,8 @@ export class FtpTransport {
   async close() { this.client.close(); }
 }
 
+const TRANSFER_CHUNK = 64 * 1024;
+
 export class SftpTransport {
   #timeoutError = null;
 
@@ -76,21 +79,33 @@ export class SftpTransport {
     this.root = null;
   }
 
+  // The timeout measures inactivity. A transfer passes `progress` a callback
+  // to call for each chunk, so a large file that keeps moving is not cut off
+  // while a stalled request still is.
   async #run(operation, action) {
     if (this.#timeoutError) throw this.#timeoutError;
     const timeoutMs = this.config.sftpTimeoutMs ?? DEFAULT_SFTP_TIMEOUT_MS;
     let timer;
-    const deadline = new Promise((_, reject) => {
+    let settled = false;
+    let expire;
+    const deadline = new Promise((_, reject) => { expire = reject; });
+    const progress = () => {
+      if (settled) return;
+      clearTimeout(timer);
       timer = setTimeout(() => {
-        this.#timeoutError = new UserError(`SFTP ${operation} timed out after ${timeoutMs} ms. The connection was closed.`);
-        reject(this.#timeoutError);
+        this.#timeoutError = new UserError(`SFTP ${operation} timed out after ${timeoutMs} ms without progress. The connection was closed.`);
+        expire(this.#timeoutError);
         // ssh2-sftp-client.end() waits for the close event. Destroy the
         // underlying SSH connection so a stalled request cannot keep it open.
         this.client.client.destroy();
       }, timeoutMs);
-    });
-    try { return await Promise.race([deadline, action()]); }
-    finally { clearTimeout(timer); }
+    };
+    progress();
+    try { return await Promise.race([deadline, action(progress)]); }
+    finally {
+      settled = true;
+      clearTimeout(timer);
+    }
   }
 
   async access() {
@@ -124,8 +139,34 @@ export class SftpTransport {
       modifiedAt: item.modifyTime ? new Date(item.modifyTime) : undefined
     }));
   }
-  async downloadTo(local, relative) { await this.#run('download', () => this.client.get(this.remote(relative), local)); }
-  async uploadFrom(data, relative) { await this.#run('upload', () => this.client.put(data, this.remote(relative))); }
+  async downloadTo(local, relative) {
+    await this.#run('download', async progress => {
+      const counted = new Transform({ transform(chunk, _encoding, callback) { progress(); callback(null, chunk); } });
+      const delivered = pipeline(counted, local);
+      let failure;
+      try { await this.client.get(this.remote(relative), counted); }
+      catch (error) {
+        failure = error;
+        counted.destroy(error);
+      }
+      // A sink error, such as the byte limit, is the cause; prefer it to the
+      // client's report of the aborted read.
+      await delivered;
+      if (failure) throw failure;
+    });
+  }
+  async uploadFrom(data, relative) {
+    await this.#run('upload', progress => {
+      // Feed the buffer in chunks so each one the server accepts counts as progress.
+      const source = Readable.from((function* () {
+        for (let offset = 0; offset < data.length; offset += TRANSFER_CHUNK) {
+          progress();
+          yield data.subarray(offset, offset + TRANSFER_CHUNK);
+        }
+      })(), { objectMode: false });
+      return this.client.put(source, this.remote(relative));
+    });
+  }
   async rename(from, to, replace) {
     const source = this.remote(from);
     const target = this.remote(to);
