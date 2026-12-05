@@ -22,6 +22,10 @@ export class FtpTransport {
     });
   }
   async cd(root) { await this.client.cd(root); }
+  async ping() {
+    if (this.client.closed) throw new Error('FTP connection is closed.');
+    await this.client.send('NOOP');
+  }
   async list(relative) { return this.client.list(relative); }
   async downloadTo(local, relative) { await this.client.downloadTo(local, relative); }
   async uploadFrom(data, relative) { await this.client.uploadFrom(Readable.from([data]), relative); }
@@ -121,6 +125,7 @@ export class SftpTransport {
     if (await this.#run('root check', () => this.client.exists(root)) !== 'd') throw new UserError('Remote root is not a directory.');
     this.root = root;
   }
+  async ping() { await this.#run('keepalive check', () => this.client.cwd()); }
   remote(relative) {
     if (!this.root) throw new Error('SFTP root is not set.');
     return path.posix.join(this.root, relative);

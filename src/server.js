@@ -68,6 +68,9 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync.native(import
     const config = loadConfig();
     if (config.protocol === 'ftp') console.error('[ftp-workspace-mcp] Warning: plain FTP sends the password and files unencrypted. Use sftp or ftps if the server supports it.');
     const workspace = new FtpWorkspace(config);
+    // The client closes stdin to end the session. Close the idle remote
+    // connection then, or its socket would keep the process running.
+    for (const event of ['end', 'close']) process.stdin.once(event, () => { workspace.close(); });
     await serveStdio(() => createServer(workspace));
   } catch (error) {
     console.error(error instanceof UserError ? error.message : 'Failed to start remote MCP server.');
