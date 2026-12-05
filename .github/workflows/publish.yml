@@ -64,6 +64,22 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.release.tag_name }}
+      # The registry rejects a version npm does not serve yet, and a new
+      # version took about 2.5 minutes to appear for 0.6.1.
+      - name: Wait for npm to serve the new version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          spec="$(jq -r .name package.json)@${TAG#v}"
+          for attempt in $(seq 1 40); do
+            if npm view "$spec" version >/dev/null 2>&1; then
+              echo "$spec is available."
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::$spec did not appear on npm within 10 minutes."
+          exit 1
       - uses: ./.github/actions/mcp-publisher
       - run: mcp-publisher login github-oidc
       - run: mcp-publisher publish
