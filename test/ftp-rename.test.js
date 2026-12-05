@@ -79,3 +79,18 @@ test('FTP directory creation and removal act on one directory', async () => {
   await transport.rmdir('a/b');
   assert.deepEqual(commands, ['MKD a/b', 'RMD a/b']);
 });
+
+test('FTP permissions come from a Unix listing and change with SITE CHMOD', async () => {
+  const commands = [];
+  const transport = new FtpTransport({}, {
+    async list(dir) {
+      commands.push(`LIST ${dir}`);
+      return [{ name: 'a.php', permissions: { user: 6, group: 4, world: 0 } }, { name: 'b.php' }];
+    },
+    async send(command) { commands.push(command); }
+  });
+  assert.equal(await transport.mode('src/a.php'), 0o640);
+  assert.equal(await transport.mode('src/b.php'), null);
+  await transport.chmod('src/.stage', 0o600);
+  assert.deepEqual(commands, ['LIST src', 'LIST src', 'SITE CHMOD 600 src/.stage']);
+});

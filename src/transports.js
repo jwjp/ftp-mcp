@@ -83,6 +83,17 @@ export class FtpTransport {
   // empty directory is removed.
   async mkdir(relative) { await this.client.send(`MKD ${relative}`); }
   async rmdir(relative) { await this.client.removeEmptyDir(relative); }
+  // Permission bits from a Unix-style listing, or null when the server does
+  // not report them (as Windows FTP servers do not).
+  async mode(relative) {
+    const parent = path.posix.dirname(relative);
+    const name = path.posix.basename(relative);
+    const permissions = (await this.client.list(parent)).find(entry => entry.name === name)?.permissions;
+    if (!permissions) return null;
+    return (permissions.user << 6) | (permissions.group << 3) | permissions.world;
+  }
+  // SITE CHMOD is a common extension, not part of the FTP standard.
+  async chmod(relative, mode) { await this.client.send(`SITE CHMOD ${mode.toString(8).padStart(3, '0')} ${relative}`); }
   async close() { this.client.close(); }
 }
 
@@ -217,6 +228,11 @@ export class SftpTransport {
     }));
   }
   async rmdir(relative) { await this.#run('directory cleanup', () => this.client.rmdir(this.remote(relative), false)); }
+  async mode(relative) {
+    const { mode } = await this.#run('permission check', () => this.client.stat(this.remote(relative)));
+    return Number.isInteger(mode) ? mode & 0o777 : null;
+  }
+  async chmod(relative, mode) { await this.#run('permission change', () => this.client.chmod(this.remote(relative), mode)); }
   async close() {
     if (!this.#timeoutError) await this.#run('disconnect', () => this.client.end());
   }

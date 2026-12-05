@@ -171,11 +171,15 @@ test('SFTP transport verifies host key and supports single-file workflow', async
     },
     async get(remote, target) { target.end(files.get(remote)); await once(target, 'finish'); },
     async put(source, remote) { files.set(remote, Buffer.concat(await source.toArray())); },
-    async posixRename(from, to) { files.set(to, files.get(from)); files.delete(from); },
-    async rename(from, to) { files.set(to, files.get(from)); files.delete(from); },
+    async posixRename(from, to) { files.set(to, files.get(from)); files.delete(from); modes.set(to, modes.get(from)); },
+    async rename(from, to) { files.set(to, files.get(from)); files.delete(from); modes.set(to, modes.get(from)); },
     async delete(remote) { files.delete(remote); },
+    async stat(remote) { return { mode: 0o100000 | (modes.get(remote) ?? 0o644) }; },
+    async chmod(remote, mode) { chmods.push([remote.replace(/\.mcp-upload-[^/]+$/u, 'stage'), mode]); modes.set(remote, mode); },
     async end() {}
   };
+  const modes = new Map([['/project/src/a.php', 0o600]]);
+  const chmods = [];
   const config = { protocol: 'sftp', host: 'example.com', port: 22, user: 'u', password: 'p', remoteRoot: '/project', localRoot: local, extra: [], maxBytes: 1024, sftpHostKeySha256: fingerprint };
   const workspace = new FtpWorkspace(config, () => new SftpTransport(config, fake));
   assert.deepEqual((await workspace.list()).entries.map(item => item.name), ['src']);
@@ -193,6 +197,10 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   assert.ok(preview.uploadToken);
   assert.equal((await workspace.upload('src/a.php', preview.uploadToken)).status, 'uploaded');
   assert.equal(files.get('/project/src/a.php').toString(), 'new');
+  // Each staged replacement got the private file's permissions, including
+  // the first one that the server could not rename into place.
+  assert.deepEqual(chmods, [['/project/src/stage', 0o600], ['/project/src/stage', 0o600]]);
+  assert.equal(modes.get('/project/src/a.php'), 0o600);
 });
 
 test('SFTP transport reads a private key file without exposing it in results', async t => {

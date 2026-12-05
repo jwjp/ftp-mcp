@@ -14,7 +14,8 @@ import { FtpWorkspace } from '../src/workspace.js';
 const hash = data => createHash('sha256').update(data).digest('hex');
 
 // files maps paths to contents; dirs holds directories with no files yet.
-function fakeClient(files, dirs = new Set()) {
+// modes holds permission bits; a file without an entry has none to report.
+function fakeClient(files, dirs = new Set(), modes = new Map()) {
   return {
     async access() {}, async cd() {}, async ping() {}, close() {},
     async list(dir) {
@@ -36,8 +37,16 @@ function fakeClient(files, dirs = new Set()) {
     },
     async downloadTo(target, name) { target.end(files.get(name)); await once(target, 'finish'); },
     async uploadFrom(source, name) { files.set(name, Buffer.concat(await source.toArray())); },
-    async rename(from, to) { files.set(to, files.get(from)); files.delete(from); },
+    async rename(from, to) {
+      files.set(to, files.get(from));
+      files.delete(from);
+      if (modes.has(from)) modes.set(to, modes.get(from));
+      else modes.delete(to);
+      modes.delete(from);
+    },
     async remove(name) { files.delete(name); },
+    async mode(name) { return modes.get(name) ?? null; },
+    async chmod(name, mode) { modes.set(name, mode); },
     async mkdir(name) {
       if (dirs.has(name) || [...files.keys()].some(file => file === name || file.startsWith(`${name}/`))) throw new Error(`${name} exists`);
       dirs.add(name);
@@ -514,4 +523,37 @@ test('preview rejects a remote parent that is a file', async t => {
   await fs.writeFile(path.join(root, 'a', 'c.txt'), 'data');
   const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(new Map([['a', Buffer.from('file')]])));
   await assert.rejects(workspace.previewUpload('a/c.txt'), /Remote parent is not a directory/);
+});
+
+test('a replacement keeps the permissions of the file it replaces', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'config.php'), 'new secret');
+  await fs.writeFile(path.join(root, 'fresh.php'), 'new file');
+  const files = new Map([['config.php', Buffer.from('old secret')]]);
+  const modes = new Map([['config.php', 0o600]]);
+  const fake = fakeClient(files, new Set(), modes);
+  const uploadFrom = fake.uploadFrom;
+  // The server gives every new file its default permissions.
+  fake.uploadFrom = async (source, name) => { await uploadFrom(source, name); modes.set(name, 0o644); };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  const preview = await workspace.previewUpload('config.php');
+  const result = await workspace.upload('config.php', preview.uploadToken);
+  assert.equal(result.warning, undefined);
+  assert.equal(files.get('config.php').toString(), 'new secret');
+  assert.equal(modes.get('config.php'), 0o600);
+
+  // A new file keeps the server's default.
+  const fresh = await workspace.previewUpload('fresh.php');
+  await workspace.upload('fresh.php', fresh.uploadToken);
+  assert.equal(modes.get('fresh.php'), 0o644);
+
+  // A server that refuses the change still gets the upload, with a warning.
+  await fs.writeFile(path.join(root, 'config.php'), 'newer secret');
+  fake.chmod = async () => { throw new Error('SITE CHMOD not understood'); };
+  const again = await workspace.previewUpload('config.php');
+  const refused = await workspace.upload('config.php', again.uploadToken);
+  assert.equal(refused.status, 'uploaded');
+  assert.equal(files.get('config.php').toString(), 'newer secret');
+  assert.match(refused.warning, /refused to keep the previous permissions \(600\); check config\.php/);
 });

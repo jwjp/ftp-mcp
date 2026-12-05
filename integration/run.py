@@ -61,7 +61,7 @@ class ImplicitTLSHandler(TLS_FTPHandler):
 @contextmanager
 def serve_ftp(protocol, remote):
     authorizer = DummyAuthorizer()
-    authorizer.add_user("fixture", "fixture-password", str(remote), perm="elradfmw")
+    authorizer.add_user("fixture", "fixture-password", str(remote), perm="elradfmwM")
     handlers = {"ftp": FTPHandler, "ftps": TLS_FTPHandler, "ftps-implicit": ImplicitTLSHandler}
 
     class Handler(handlers[protocol]):
@@ -142,7 +142,8 @@ class SftpFiles(ssh.SFTPServerInterface):
             handle.readfile = BytesIO(self.file(name).read_bytes())
             return handle
         handle = ssh.SFTPHandle(flags)
-        descriptor = os.open(self.file(name), flags | getattr(os, "O_BINARY", 0), 0o600)
+        # Like most servers, give new files a default the upload must correct.
+        descriptor = os.open(self.file(name), flags | getattr(os, "O_BINARY", 0), 0o644)
         handle.readfile = handle.writefile = os.fdopen(descriptor, "wb" if flags & os.O_WRONLY else "rb")
         return handle
 
@@ -159,6 +160,11 @@ class SftpFiles(ssh.SFTPServerInterface):
 
     def remove(self, name):
         self.file(name).unlink()
+        return ssh.SFTP_OK
+
+    def chattr(self, name, attr):
+        if attr._flags & attr.FLAG_PERMISSIONS:
+            os.chmod(self.file(name), attr.st_mode & 0o7777)
         return ssh.SFTP_OK
 
     def mkdir(self, name, attr):
@@ -218,6 +224,11 @@ def run(protocol, cli=""):
         target = remote / "target.txt"
         original = bytes(range(256)) * 1024
         target.write_bytes(original)
+        # A private file must stay private after it is replaced. Windows has
+        # no Unix permission bits to check.
+        private = os.name != "nt"
+        if private:
+            target.chmod(0o600)
         inventory = remote / "inventory"
         inventory.mkdir()
         for index in range(201):
@@ -232,6 +243,8 @@ def run(protocol, cli=""):
                 timeout=45,
             )
             assert target.read_bytes() == original[:65536] + bytes(range(255, -1, -1)) * 768
+            if private:
+                assert target.stat().st_mode & 0o777 == 0o600, oct(target.stat().st_mode)
             assert sorted(item.name for item in remote.iterdir()) == ["inventory", "new", "target.txt"]
             assert [item.name for item in (remote / "new").iterdir()] == ["deep"]
             assert (remote / "new" / "deep" / "fresh.txt").read_bytes() == b"in a new directory"
