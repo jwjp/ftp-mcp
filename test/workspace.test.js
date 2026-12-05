@@ -15,7 +15,7 @@ const hash = data => createHash('sha256').update(data).digest('hex');
 
 function fakeClient(files) {
   return {
-    async access() {}, async cd() {}, close() {},
+    async access() {}, async cd() {}, async ping() {}, close() {},
     async list(dir) {
       const prefix = dir === '.' ? '' : `${dir}/`;
       const entries = new Map();

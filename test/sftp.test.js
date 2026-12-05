@@ -67,6 +67,7 @@ test('SFTP transport verifies host key and supports single-file workflow', async
       assert.equal(options.password, 'p');
     },
     async exists(remote) { return remote === '/project' ? 'd' : false; },
+    async cwd() { return '/project'; },
     async list(dir) {
       const prefix = `${dir.replace(/\/$/u, '')}/`;
       const names = new Map();

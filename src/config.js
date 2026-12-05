@@ -3,6 +3,7 @@ import path from 'node:path';
 import { relativePath, UserError, withinRoot } from './paths.js';
 
 export const DEFAULT_SFTP_TIMEOUT_MS = 30_000;
+export const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 
 export function loadConfig(env = process.env) {
   const get = (name, legacy) => env[name] ?? env[legacy];
@@ -33,6 +34,10 @@ export function loadConfig(env = process.env) {
   for (const item of extra) relativePath(item);
   const maxBytes = Number(get('REMOTE_MAX_FILE_BYTES', 'FTP_MAX_FILE_BYTES') || 10 * 1024 * 1024);
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 100 * 1024 * 1024) throw new UserError('REMOTE_MAX_FILE_BYTES must be between 1 and 104857600.');
+  const idleTimeoutMs = Number(env.REMOTE_IDLE_TIMEOUT_MS || DEFAULT_IDLE_TIMEOUT_MS);
+  if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 0 || idleTimeoutMs > 2_147_483_647) {
+    throw new UserError('REMOTE_IDLE_TIMEOUT_MS must be an integer between 0 and 2147483647.');
+  }
 
   let sftpPrivateKeyFile = null;
   let sftpHostKeySha256 = null;
@@ -61,7 +66,7 @@ export function loadConfig(env = process.env) {
   return {
     protocol, host, user, password, port,
     secure: protocol === 'ftps' ? true : protocol === 'ftps-implicit' ? 'implicit' : false,
-    remoteRoot: root, localRoot, extra, maxBytes,
+    remoteRoot: root, localRoot, extra, maxBytes, idleTimeoutMs,
     sftpPrivateKeyFile, sftpPassphrase: env.SFTP_PASSPHRASE,
     sftpHostKeySha256, sftpTimeoutMs
   };

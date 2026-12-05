@@ -3,13 +3,25 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Writable } from 'node:stream';
 import { FileType } from 'basic-ftp';
+import { DEFAULT_IDLE_TIMEOUT_MS } from './config.js';
 import { localPath, safePath, UserError } from './paths.js';
 import { createTransport } from './transports.js';
 
 const sha256 = data => createHash('sha256').update(data).digest('hex');
 export const LIST_LIMIT = 200;
 
+// Closing a connection cannot undo a completed transfer. Do not turn a
+// successful upload into a failure that prompts an unsafe retry.
+async function closeQuietly(client) {
+  try { await client.close(); }
+  catch { /* The operation result is more useful than a close error. */ }
+}
+
 export class FtpWorkspace {
+  #clientQueue = Promise.resolve();
+  #idle = null;
+  #closed = false;
+
   constructor(config, clientFactory = () => createTransport(config)) {
     this.config = config;
     this.clientFactory = clientFactory;
@@ -23,17 +35,77 @@ export class FtpWorkspace {
     return operation;
   }
 
-  async withClient(action) {
+  // One remote connection serves one operation at a time: an FTP control
+  // connection cannot run two commands at once, and a shared SFTP session
+  // would interleave a listing with an upload's verification.
+  withClient(action) {
+    const operation = this.#clientQueue.then(() => this.#useClient(action));
+    this.#clientQueue = operation.catch(() => {});
+    return operation;
+  }
+
+  async #useClient(action) {
+    const client = await this.#acquire();
+    let result;
+    try {
+      result = await action(client);
+    } catch (error) {
+      // A failed operation can leave a transfer half done or the connection
+      // in an unknown state. Never hand that connection to the next caller.
+      await closeQuietly(client);
+      throw error;
+    }
+    await this.#release(client);
+    return result;
+  }
+
+  async #acquire() {
+    const idle = this.#idle;
+    this.#idle = null;
+    if (idle) {
+      clearTimeout(idle.timer);
+      // The server may have closed an idle connection. Check before reuse so
+      // the caller's operation does not fail on a stale connection.
+      try {
+        await idle.client.ping();
+        return idle.client;
+      } catch {
+        await closeQuietly(idle.client);
+      }
+    }
     const client = this.clientFactory();
     try {
       await client.access();
       await client.cd(this.config.remoteRoot);
-      return await action(client);
-    } finally {
-      // Closing a connection cannot undo a completed transfer. Do not turn a
-      // successful upload into a failure that prompts an unsafe retry.
-      try { await client.close(); }
-      catch { /* The operation result is more useful than a close error. */ }
+    } catch (error) {
+      await closeQuietly(client);
+      throw error;
+    }
+    return client;
+  }
+
+  async #release(client) {
+    const idleMs = this.config.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    if (this.#closed || idleMs === 0) return closeQuietly(client);
+    const timer = setTimeout(() => {
+      if (this.#idle?.client !== client) return;
+      this.#idle = null;
+      closeQuietly(client);
+    }, idleMs);
+    // An idle connection must not keep the process alive on its own timer.
+    timer.unref();
+    this.#idle = { client, timer };
+  }
+
+  // Close the idle connection and stop keeping new ones. An operation in
+  // progress finishes and then closes its connection.
+  async close() {
+    this.#closed = true;
+    const idle = this.#idle;
+    this.#idle = null;
+    if (idle) {
+      clearTimeout(idle.timer);
+      await closeQuietly(idle.client);
     }
   }
 
