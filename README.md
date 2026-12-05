@@ -148,4 +148,6 @@ python -m pip install -r integration/requirements.txt
 python integration/run.py
 ```
 
+To release, bump the version in `package.json` and `package-lock.json` through a pull request, then publish a GitHub release tagged `v<version>` on the merge commit. The `Publish` workflow checks that the tag matches `package.json`, runs the tests, and publishes to npm through trusted publishing, so no npm token is stored in the repository.
+
 Test against your own server before relying on a production upload. Contributions are welcome under the MIT license.
