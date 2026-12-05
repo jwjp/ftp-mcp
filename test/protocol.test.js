@@ -13,10 +13,21 @@ for (const mode of ['legacy', 'auto']) {
   test(`stdio MCP ${mode} handshake exposes guarded tools`, async t => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-protocol-'));
     t.after(() => fs.rm(root, { recursive: true, force: true }));
+    let entry = serverFile;
+    if (mode === 'auto') {
+      const link = path.join(root, 'bin');
+      if (process.platform === 'win32') {
+        await fs.symlink(path.dirname(serverFile), link, 'junction');
+        entry = path.join(link, path.basename(serverFile));
+      } else {
+        await fs.symlink(serverFile, link, 'file');
+        entry = link;
+      }
+    }
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [serverFile],
-      env: { ...process.env, FTP_HOST: '127.0.0.1', FTP_USER: 'test', FTP_PASS: 'test', FTP_REMOTE_ROOT: '/', FTP_LOCAL_ROOT: root }
+      args: [entry],
+      env: { REMOTE_PROTOCOL: 'ftps', REMOTE_HOST: '127.0.0.1', REMOTE_USER: 'test', REMOTE_PASSWORD: 'test', REMOTE_ROOT: '/', LOCAL_ROOT: root }
     });
     const client = new Client({ name: 'ftp-workspace-test', version: '1.0.0' }, { versionNegotiation: { mode } });
     try {
