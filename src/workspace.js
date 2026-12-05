@@ -528,10 +528,15 @@ export class FtpWorkspace {
   // A replacement is a new file, so it would get the server's default
   // permissions. Give the staged file the target's permission bits before the
   // rename, so a private file such as a 0600 configuration stays private.
-  async #copyMode(client, relative, staged) {
-    const mode = await client.mode(relative);
-    if (mode === null || mode === await client.mode(staged)) return null;
-    try { await client.chmod(staged, mode); }
+  // An FTP listing already carries the permission bits, so the entries read
+  // during this upload answer without another LIST. Other transports, and
+  // listings without bits, ask the server.
+  async #copyMode(client, target, staged) {
+    const modeOf = async ({ relative, entry }) => client.modeFromListing?.(entry) ?? client.mode(relative);
+    const mode = await modeOf(target);
+    const relative = target.relative;
+    if (mode === null || mode === await modeOf(staged)) return null;
+    try { await client.chmod(staged.relative, mode); }
     catch { return `Upload succeeded, but the server refused to keep the previous permissions (${mode.toString(8).padStart(3, '0')}); check ${relative}.`; }
     return null;
   }
@@ -555,13 +560,15 @@ export class FtpWorkspace {
         source.destroy();
         await handle.close();
       }
-      const stagedFile = await this.readRemote(client, staged);
+      const stagedEntry = await this.#remoteEntry(client, staged);
+      const stagedFile = stagedEntry ? await this.#readRemote(client, staged, stagedEntry) : null;
       if (stagedFile?.sha256 !== preview.localSha256) throw new UserError('Staged upload verification failed.');
       const latestLocal = await this.localFile(relative);
       if (latestLocal.sha256 !== preview.localSha256) throw new UserError('Local file changed during upload.');
-      const latestRemote = await this.readRemote(client, relative);
+      const targetEntry = await this.#remoteEntry(client, relative);
+      const latestRemote = targetEntry ? await this.#readRemote(client, relative, targetEntry) : null;
       if ((latestRemote?.sha256 ?? null) !== preview.remoteSha256) throw new UserError('Remote file changed during upload.');
-      const permissionWarning = latestRemote ? await this.#copyMode(client, relative, staged) : null;
+      const permissionWarning = latestRemote ? await this.#copyMode(client, { relative, entry: targetEntry }, { relative: staged, entry: stagedEntry }) : null;
       const backup = await client.rename(staged, relative, latestRemote !== null);
       return { backup, stagedFile, permissionWarning };
     } catch (error) {

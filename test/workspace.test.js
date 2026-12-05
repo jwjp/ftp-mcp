@@ -704,3 +704,50 @@ test('compare hashes at most COMPARE_HASH_LIMIT same-size pairs per page', async
   assert.equal(result.hashLimited, true);
   assert.deepEqual(result.entries.map(entry => entry.status), [...Array(20).fill('same'), ...Array(5).fill('sameSize')]);
 });
+
+test('an FTP replacement takes permission bits from listings it already read', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'site'));
+  await fs.writeFile(path.join(root, 'site', 'config.php'), 'new secret');
+  const files = new Map([['site/config.php', { data: Buffer.from('old secret'), mode: 0o600 }]]);
+  const bits = mode => ({ user: (mode >> 6) & 7, group: (mode >> 3) & 7, world: mode & 7 });
+  const commands = [];
+  // A basic-ftp Client stand-in with a Unix-style listing; new files get 0644.
+  const ftp = {
+    closed: false,
+    async access() {}, async cd() {}, close() {},
+    async send(command) {
+      commands.push(command);
+      const [, mode, name] = command.match(/^SITE CHMOD ([0-7]+) (.+)$/u) ?? [];
+      if (name) files.get(name).mode = parseInt(mode, 8);
+    },
+    async list(dir) {
+      commands.push(`LIST ${dir}`);
+      const prefix = dir === '.' ? '' : `${dir}/`;
+      const entries = new Map();
+      for (const [name, file] of files) {
+        if (!name.startsWith(prefix)) continue;
+        const rest = name.slice(prefix.length);
+        const first = rest.split('/')[0];
+        entries.set(first, rest.includes('/')
+          ? { name: first, type: FileType.Directory, size: 0, permissions: bits(0o755) }
+          : { name: first, type: FileType.File, size: file.data.length, permissions: bits(file.mode) });
+      }
+      return [...entries.values()];
+    },
+    async downloadTo(target, name) { target.end(files.get(name).data); await once(target, 'finish'); },
+    async uploadFrom(source, name) { files.set(name, { data: Buffer.concat(await source.toArray()), mode: 0o644 }); },
+    async rename(from, to) { files.set(to, files.get(from)); files.delete(from); },
+    async remove(name) { files.delete(name); }
+  };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024, idleTimeoutMs: 0 }, () => new FtpTransport({}, ftp));
+  const preview = await workspace.previewUpload('site/config.php');
+  commands.length = 0;
+  const result = await workspace.upload('site/config.php', preview.uploadToken);
+  assert.equal(result.warning, undefined);
+  assert.deepEqual(files.get('site/config.php'), { data: Buffer.from('new secret'), mode: 0o600 });
+  // No LIST beyond the upload's own checks; the mode came from those listings.
+  assert.equal(commands.filter(command => command.startsWith('LIST')).length, 5);
+  assert.deepEqual(commands.filter(command => !command.startsWith('LIST')).map(command => command.replace(/\.mcp-upload-[^ ]+$/u, 'stage')), ['SITE CHMOD 600 site/stage']);
+});
