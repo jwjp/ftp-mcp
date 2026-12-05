@@ -7,18 +7,24 @@ import path from 'node:path';
 import test from 'node:test';
 import { FileType } from 'basic-ftp';
 import { loadConfig } from '../src/config.js';
-import { localPath, safePath } from '../src/paths.js';
+import { localPath, safePath, UserError } from '../src/paths.js';
 import { FtpTransport } from '../src/transports.js';
 import { FtpWorkspace } from '../src/workspace.js';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
 
-function fakeClient(files) {
+// files maps paths to contents; dirs holds directories with no files yet.
+function fakeClient(files, dirs = new Set()) {
   return {
     async access() {}, async cd() {}, async ping() {}, close() {},
     async list(dir) {
       const prefix = dir === '.' ? '' : `${dir}/`;
       const entries = new Map();
+      for (const name of dirs) {
+        if (!name.startsWith(prefix)) continue;
+        const first = name.slice(prefix.length).split('/')[0];
+        if (first) entries.set(first, { name: first, type: FileType.Directory, size: 0 });
+      }
       for (const [name, bytes] of files) {
         if (!name.startsWith(prefix)) continue;
         const rest = name.slice(prefix.length);
@@ -31,7 +37,15 @@ function fakeClient(files) {
     async downloadTo(target, name) { target.end(files.get(name)); await once(target, 'finish'); },
     async uploadFrom(source, name) { files.set(name, Buffer.concat(await source.toArray())); },
     async rename(from, to) { files.set(to, files.get(from)); files.delete(from); },
-    async remove(name) { files.delete(name); }
+    async remove(name) { files.delete(name); },
+    async mkdir(name) {
+      if (dirs.has(name) || [...files.keys()].some(file => file === name || file.startsWith(`${name}/`))) throw new Error(`${name} exists`);
+      dirs.add(name);
+    },
+    async rmdir(name) {
+      if ([...files.keys(), ...dirs].some(item => item.startsWith(`${name}/`))) throw new Error(`${name} is not empty`);
+      dirs.delete(name);
+    }
   };
 }
 
@@ -431,4 +445,73 @@ test('upload verification rejects a renamed file of the wrong size', async t => 
   const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
   const preview = await workspace.previewUpload('a.php');
   await assert.rejects(workspace.upload('a.php', preview.uploadToken), /Upload verification failed/);
+});
+
+test('upload creates the missing remote directories its preview listed', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'src', 'new', 'deep'), { recursive: true });
+  await fs.writeFile(path.join(root, 'src', 'new', 'deep', 'a.php'), 'fresh');
+  await fs.writeFile(path.join(root, 'src', 'b.php'), 'beside');
+  const files = new Map([['src/old.php', Buffer.from('old')]]);
+  const dirs = new Set();
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files, dirs));
+  const preview = await workspace.previewUpload('src/new/deep/a.php');
+  assert.deepEqual(preview.createDirectories, ['src/new', 'src/new/deep']);
+  assert.equal(preview.remoteSha256, null);
+  // The preview itself changes nothing.
+  assert.deepEqual([...dirs], []);
+  const result = await workspace.upload('src/new/deep/a.php', preview.uploadToken);
+  assert.equal(result.status, 'uploaded');
+  assert.deepEqual(result.createdDirectories, ['src/new', 'src/new/deep']);
+  assert.equal(files.get('src/new/deep/a.php').toString(), 'fresh');
+  // A file in an existing directory needs no new directory.
+  const beside = await workspace.previewUpload('src/b.php');
+  assert.deepEqual(beside.createDirectories, []);
+  assert.equal('createdDirectories' in await workspace.upload('src/b.php', beside.uploadToken), false);
+});
+
+test('a failed upload removes the directories it created', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'a', 'b'), { recursive: true });
+  await fs.writeFile(path.join(root, 'a', 'b', 'c.txt'), 'data');
+  const files = new Map();
+  const dirs = new Set();
+  const fake = fakeClient(files, dirs);
+  fake.uploadFrom = async () => { throw new UserError('Upload interrupted.'); };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  const preview = await workspace.previewUpload('a/b/c.txt');
+  await assert.rejects(workspace.upload('a/b/c.txt', preview.uploadToken), { message: 'Upload interrupted.' });
+  assert.deepEqual([...dirs], []);
+  assert.deepEqual([...files.keys()], []);
+
+  // When a created directory cannot be removed, the error names it.
+  const again = await workspace.previewUpload('a/b/c.txt');
+  fake.rmdir = async () => { throw new Error('denied'); };
+  await assert.rejects(workspace.upload('a/b/c.txt', again.uploadToken), /Upload interrupted\. Created remote directory a\/b may remain\./);
+});
+
+test('upload rejects a directory created by another writer after the preview', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'a', 'b'), { recursive: true });
+  await fs.writeFile(path.join(root, 'a', 'b', 'c.txt'), 'data');
+  const files = new Map();
+  const dirs = new Set();
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files, dirs));
+  const preview = await workspace.previewUpload('a/b/c.txt');
+  dirs.add('a');
+  await assert.rejects(workspace.upload('a/b/c.txt', preview.uploadToken), /Remote directories changed since the preview/);
+  assert.deepEqual([...dirs], ['a']);
+  assert.deepEqual([...files.keys()], []);
+});
+
+test('preview rejects a remote parent that is a file', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'a'));
+  await fs.writeFile(path.join(root, 'a', 'c.txt'), 'data');
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(new Map([['a', Buffer.from('file')]])));
+  await assert.rejects(workspace.previewUpload('a/c.txt'), /Remote parent is not a directory/);
 });

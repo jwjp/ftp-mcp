@@ -68,3 +68,14 @@ test('FTPS requires a trusted certificate and sends the DNS hostname as SNI', as
     }
   }
 });
+
+test('FTP directory creation and removal act on one directory', async () => {
+  const commands = [];
+  const transport = new FtpTransport({}, {
+    async send(command) { commands.push(command); },
+    async removeEmptyDir(target) { commands.push(`RMD ${target}`); }
+  });
+  await transport.mkdir('a/b');
+  await transport.rmdir('a/b');
+  assert.deepEqual(commands, ['MKD a/b', 'RMD a/b']);
+});
