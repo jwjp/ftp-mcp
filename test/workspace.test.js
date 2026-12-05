@@ -639,3 +639,68 @@ test('each operation lists a parent directory at most once, except to recheck th
   await workspace.list('a/b');
   assert.deepEqual(lists, ['.', 'a', 'a/b']);
 });
+
+test('compare reports how a local directory differs from its remote counterpart', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'src', 'lib'), { recursive: true });
+  await fs.mkdir(path.join(root, 'src', 'node_modules'));
+  await fs.mkdir(path.join(root, 'src', 'thing'));
+  for (const [name, content] of [['same.php', 'abc'], ['edited.php', 'xyz'], ['longer.php', 'longer'], ['local.php', 'new'], ['.env', 'SECRET=1']]) {
+    await fs.writeFile(path.join(root, 'src', name), content);
+  }
+  const files = new Map([
+    ['src/same.php', Buffer.from('abc')], ['src/edited.php', Buffer.from('xyQ')], ['src/longer.php', Buffer.from('short')],
+    ['src/remote.php', Buffer.from('r')], ['src/lib/a.php', Buffer.from('a')], ['src/thing', Buffer.from('file here')],
+    ['src/vendor/x.php', Buffer.from('x')]
+  ]);
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files));
+  const plain = await workspace.compare('src');
+  assert.deepEqual(plain, {
+    path: 'src', localExists: true, remoteExists: true, truncated: false, nextCursor: null,
+    entries: [
+      { name: 'edited.php', type: 'file', status: 'sameSize', localBytes: 3, remoteBytes: 3 },
+      { name: 'lib', type: 'directory', status: 'both', localBytes: null, remoteBytes: null },
+      { name: 'local.php', type: 'file', status: 'localOnly', localBytes: 3, remoteBytes: null },
+      { name: 'longer.php', type: 'file', status: 'sizeDiffers', localBytes: 6, remoteBytes: 5 },
+      { name: 'remote.php', type: 'file', status: 'remoteOnly', localBytes: null, remoteBytes: 1 },
+      { name: 'same.php', type: 'file', status: 'sameSize', localBytes: 3, remoteBytes: 3 },
+      { name: 'thing', type: 'mixed', status: 'typeDiffers', localBytes: null, remoteBytes: 9 }
+    ]
+  });
+  // Excluded entries (.env, node_modules, vendor) never appear.
+  const hashed = await workspace.compare('src', '', true);
+  assert.equal(hashed.hashLimited, false);
+  assert.deepEqual(hashed.entries.filter(entry => entry.name.endsWith('.php') && entry.localBytes === entry.remoteBytes).map(entry => [entry.name, entry.status]),
+    [['edited.php', 'differs'], ['same.php', 'same']]);
+  assert.deepEqual((await workspace.compare('src', 'longer.php')).entries.map(entry => entry.name), ['remote.php', 'same.php', 'thing']);
+  // A directory that exists on only one side.
+  const only = await workspace.compare('src/lib');
+  assert.equal(only.localExists, true);
+  assert.deepEqual(only.entries, [{ name: 'a.php', type: 'file', status: 'remoteOnly', localBytes: null, remoteBytes: 1 }]);
+  const missing = await workspace.compare('docs');
+  assert.deepEqual([missing.localExists, missing.remoteExists, missing.entries], [false, false, []]);
+  await assert.rejects(workspace.compare('src/thing'), /Remote path is not a directory/);
+  await assert.rejects(workspace.compare('src/same.php'), /Local path is not a directory/);
+  await assert.rejects(workspace.compare('src/node_modules'), /excluded/);
+});
+
+test('compare hashes at most COMPARE_HASH_LIMIT same-size pairs per page', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const files = new Map();
+  for (let i = 0; i < 25; i++) {
+    const name = `f${String(i).padStart(2, '0')}.txt`;
+    await fs.writeFile(path.join(root, name), 'same');
+    files.set(name, Buffer.from('same'));
+  }
+  const fake = fakeClient(files);
+  let reads = 0;
+  const download = fake.downloadTo;
+  fake.downloadTo = (target, name) => { reads++; return download(target, name); };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  const result = await workspace.compare('', '', true);
+  assert.equal(reads, 20);
+  assert.equal(result.hashLimited, true);
+  assert.deepEqual(result.entries.map(entry => entry.status), [...Array(20).fill('same'), ...Array(5).fill('sameSize')]);
+});

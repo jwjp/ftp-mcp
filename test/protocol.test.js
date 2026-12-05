@@ -33,7 +33,7 @@ for (const mode of ['legacy', 'auto']) {
     try {
       await client.connect(transport);
       const tools = await client.listTools();
-      assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_download', 'remote_list', 'remote_preview_upload', 'remote_upload']);
+      assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_compare', 'remote_download', 'remote_list', 'remote_preview_upload', 'remote_upload']);
       const list = tools.tools.find(tool => tool.name === 'remote_list');
       assert.deepEqual(Object.keys(list.inputSchema.properties).sort(), ['cursor', 'path']);
       assert.ok(!list.inputSchema.required?.includes('cursor'), 'cursor must be optional');
@@ -65,7 +65,7 @@ test('delete tools are registered only when REMOTE_ALLOW_DELETE is true', async 
   try {
     await client.connect(transport);
     const tools = await client.listTools();
-    assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_delete', 'remote_download', 'remote_list', 'remote_preview_delete', 'remote_preview_upload', 'remote_upload']);
+    assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_compare', 'remote_delete', 'remote_download', 'remote_list', 'remote_preview_delete', 'remote_preview_upload', 'remote_upload']);
     const remove = tools.tools.find(tool => tool.name === 'remote_delete');
     assert.equal(remove.annotations.destructiveHint, true);
     assert.match(client.getInstructions(), /remote_preview_delete/);

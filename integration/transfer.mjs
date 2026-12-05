@@ -97,13 +97,21 @@ await withClient({ REMOTE_ALLOW_DELETE: 'true', ...(ca ? { NODE_EXTRA_CA_CERTS: 
   const replacement = Buffer.alloc(original.length, descending);
   original.copy(replacement, 0, 0, 64 * 1024);
   const hash = data => createHash('sha256').update(data).digest('hex');
+  // Only the SFTP timeout check above created a local directory, inventory.
+  const before = await invoke('remote_compare', { path: '' });
+  assert.deepEqual(before.entries.map(entry => [entry.name, entry.status]).sort(), [['inventory', protocol === 'sftp' ? 'both' : 'remoteOnly'], ['obsolete.txt', 'remoteOnly'], [name, 'remoteOnly']]);
   const download = await invoke('remote_download', { path: name });
   assert.equal(download.status, 'downloaded');
   assert.equal(download.bytes, original.length);
   assert.equal(download.sha256, hash(original));
   const localFile = path.join(localRoot, name);
   assert.equal(hash(await fs.readFile(localFile)), hash(original));
+  const unchanged = await invoke('remote_compare', { path: '', hash: true });
+  assert.equal(unchanged.entries.find(entry => entry.name === name).status, 'same');
   await fs.writeFile(localFile, replacement);
+  // The edit keeps the size, so only the hash tells the files apart.
+  const edited = await invoke('remote_compare', { path: '', hash: true });
+  assert.deepEqual(edited.entries.find(entry => entry.name === name), { name, type: 'file', status: 'differs', localBytes: replacement.length, remoteBytes: original.length });
   const preview = await invoke('remote_preview_upload', { path: name });
   assert.equal(preview.changed, true);
   const upload = await invoke('remote_upload', { path: name, uploadToken: preview.uploadToken });
