@@ -65,7 +65,11 @@ await withClient(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}, async call => {
   async function invoke(name, args) {
     const result = await call(name, args);
     assert.ok(!result.isError, result.content[0]?.text);
-    return JSON.parse(result.content[0].text);
+    // The client validated structuredContent against the tool's output
+    // schema; the text carries the same result.
+    const value = JSON.parse(result.content[0].text);
+    assert.deepEqual(result.structuredContent, value);
+    return value;
   }
   const name = 'target.txt';
   const list = await invoke('remote_list', {});

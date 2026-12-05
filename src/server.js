@@ -10,7 +10,49 @@ import { FtpWorkspace, LIST_LIMIT } from './workspace.js';
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const relativeInput = z.string().max(4096);
 
-function result(value) { return { content: [{ type: 'text', text: JSON.stringify(value) }] }; }
+// structuredContent lets clients read fields without parsing text; the JSON
+// text stays for clients that read only content.
+function result(value) { return { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value }; }
+
+// Output schemas describe every field a tool returns. Optional fields stay
+// optional: the SDK turns a result that fails its schema into an error, and a
+// completed upload must not be reported as failed.
+const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
+const listOutput = z.object({
+  entries: z.array(z.object({
+    name: z.string(),
+    type: z.enum(['directory', 'file']),
+    size: z.number().nullable(),
+    modifiedAt: z.string().nullable()
+  })),
+  truncated: z.boolean(),
+  nextCursor: z.string().nullable()
+});
+const downloadOutput = z.object({
+  path: z.string(),
+  status: z.enum(['downloaded', 'unchanged']),
+  sha256,
+  bytes: z.number(),
+  warning: z.string().optional()
+});
+const previewOutput = z.object({
+  path: z.string(),
+  changed: z.boolean(),
+  localSha256: sha256,
+  remoteSha256: sha256.nullable(),
+  localBytes: z.number(),
+  remoteBytes: z.number().nullable(),
+  createDirectories: z.array(z.string()),
+  uploadToken: z.string().nullable()
+});
+const uploadOutput = z.object({
+  path: z.string(),
+  status: z.literal('uploaded'),
+  sha256,
+  bytes: z.number(),
+  createdDirectories: z.array(z.string()).optional(),
+  warning: z.string().optional()
+});
 
 // Error codes such as 550 or ECONNREFUSED help the caller without exposing
 // server text, which may echo paths or account details.
@@ -43,21 +85,25 @@ export function createServer(workspace) {
   server.registerTool('remote_list', {
     description: `List up to ${LIST_LIMIT} allowed entries in one remote directory, sorted by name. Use an empty path for the configured root. If truncated is true, pass nextCursor as cursor with the same path.`,
     inputSchema: z.object({ path: relativeInput.default(''), cursor: relativeInput.optional() }),
+    outputSchema: listOutput,
     annotations: { readOnlyHint: true }
   }, tool('remote_list', workspace, ({ path, cursor }) => workspace.list(path, cursor)));
   server.registerTool('remote_download', {
     description: 'Download one remote file into the configured local root. Existing differing files require their current SHA-256 as expectedLocalSha256.',
-    inputSchema: z.object({ path: relativeInput, expectedLocalSha256: z.string().regex(/^[a-f0-9]{64}$/).optional() }),
+    inputSchema: z.object({ path: relativeInput, expectedLocalSha256: sha256.optional() }),
+    outputSchema: downloadOutput,
     annotations: { readOnlyHint: false }
   }, tool('remote_download', workspace, ({ path, expectedLocalSha256 }) => workspace.download(path, expectedLocalSha256)));
   server.registerTool('remote_preview_upload', {
     description: 'Compare one local file with its remote counterpart and issue a short-lived token if upload is needed. createDirectories lists the missing remote parent directories the upload would create.',
     inputSchema: z.object({ path: relativeInput }),
+    outputSchema: previewOutput,
     annotations: { readOnlyHint: true }
   }, tool('remote_preview_upload', workspace, ({ path }) => workspace.previewUpload(path)));
   server.registerTool('remote_upload', {
     description: 'Upload exactly one file after preview, first creating the remote directories the preview listed. Reject changed local or remote content and verify uploaded bytes. Replacement may not be atomic.',
     inputSchema: z.object({ path: relativeInput, uploadToken: z.string().uuid() }),
+    outputSchema: uploadOutput,
     annotations: { readOnlyHint: false, destructiveHint: true }
   }, tool('remote_upload', workspace, ({ path, uploadToken }) => workspace.upload(path, uploadToken)));
   return server;
