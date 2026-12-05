@@ -161,7 +161,8 @@ export class FtpWorkspace {
       const page = allowed.slice(0, LIST_LIMIT);
       const truncated = allowed.length > LIST_LIMIT;
       return {
-        entries: page.map(item => ({ name: item.name, type: item.type === FileType.Directory ? 'directory' : 'file', size: item.size, modifiedAt: item.modifiedAt?.toISOString() ?? null })),
+        // A listing a server could not parse yields NaN, which JSON writes as null.
+        entries: page.map(item => ({ name: item.name, type: item.type === FileType.Directory ? 'directory' : 'file', size: Number.isFinite(item.size) ? item.size : null, modifiedAt: item.modifiedAt?.toISOString() ?? null })),
         truncated,
         nextCursor: truncated ? page.at(-1).name : null
       };
