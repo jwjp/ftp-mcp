@@ -1,13 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { Writable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 import { FileType } from 'basic-ftp';
 import { DEFAULT_IDLE_TIMEOUT_MS } from './config.js';
 import { localPath, safePath, UserError } from './paths.js';
 import { createTransport } from './transports.js';
 
-const sha256 = data => createHash('sha256').update(data).digest('hex');
+const CHUNK_BYTES = 64 * 1024;
+const LOCAL_HASH_CHUNK_BYTES = 1024 * 1024;
 export const LIST_LIMIT = 200;
 
 // Closing a connection cannot undo a completed transfer. Do not turn a
@@ -145,89 +146,138 @@ export class FtpWorkspace {
     });
   }
 
-  async readRemote(client, relative) {
+  async #remoteEntry(client, relative) {
     const entry = await this.entry(client, relative);
     if (!entry) return null;
     if (entry.type !== FileType.File) throw new UserError('Remote path is not a regular file.');
     if (entry.size > this.config.maxBytes) throw new UserError('Remote file exceeds REMOTE_MAX_FILE_BYTES.');
-    const chunks = [];
+    return entry;
+  }
+
+  async #readRemote(client, relative, entry, destination) {
+    const hash = createHash('sha256');
     let bytes = 0;
     const limit = this.config.maxBytes;
     const sink = new Writable({
       write(chunk, _encoding, callback) {
         bytes += chunk.length;
         if (bytes > limit) return callback(new UserError('Remote file exceeds REMOTE_MAX_FILE_BYTES.'));
-        chunks.push(chunk);
-        callback();
+        hash.update(chunk);
+        if (destination) destination.writeFile(chunk).then(() => callback(), callback);
+        else callback();
       }
     });
-    await client.downloadTo(sink, relative);
-    return Buffer.concat(chunks, bytes);
+    try { await client.downloadTo(sink, relative); }
+    finally { sink.destroy(); }
+    if (Number.isSafeInteger(entry.size) && bytes < entry.size) {
+      throw new UserError('Remote transfer ended before the listed file size; inspect it before retrying.');
+    }
+    return { sha256: hash.digest('hex'), bytes };
   }
 
-  async localFile(relative) {
+  async readRemote(client, relative) {
+    const entry = await this.#remoteEntry(client, relative);
+    return entry ? this.#readRemote(client, relative, entry) : null;
+  }
+
+  async #openLocal(relative) {
     const file = await localPath(this.config.localRoot, relative, this.config.extra);
     const stat = await fs.stat(file).catch(error => {
       if (error.code === 'ENOENT') return null;
       throw error;
     });
-    if (!stat) return { file, data: null };
+    if (!stat) return { file, handle: null };
     if (!stat.isFile()) throw new UserError('Local path is not a regular file.');
     if (stat.size > this.config.maxBytes) throw new UserError('Local file exceeds REMOTE_MAX_FILE_BYTES.');
-    const data = await fs.readFile(file);
-    if (data.length > this.config.maxBytes) throw new UserError('Local file exceeds REMOTE_MAX_FILE_BYTES.');
-    return { file, data, mode: stat.mode & 0o777 };
+    return { file, handle: await fs.open(file, 'r'), mode: stat.mode & 0o777 };
+  }
+
+  async *#localChunks(handle, { reuseBuffer = false } = {}) {
+    let remaining = this.config.maxBytes;
+    const chunkBytes = reuseBuffer ? LOCAL_HASH_CHUNK_BYTES : CHUNK_BYTES;
+    const scratch = reuseBuffer ? Buffer.allocUnsafe(Math.min(chunkBytes, remaining + 1)) : null;
+    for (;;) {
+      const length = Math.min(chunkBytes, remaining + 1);
+      const chunk = scratch ?? Buffer.allocUnsafe(length);
+      const { bytesRead } = await handle.read(chunk, 0, length);
+      if (bytesRead === 0) return;
+      if (bytesRead > remaining) throw new UserError('Local file exceeds REMOTE_MAX_FILE_BYTES.');
+      remaining -= bytesRead;
+      yield chunk.subarray(0, bytesRead);
+    }
+  }
+
+  async localFile(relative) {
+    const { file, handle, mode } = await this.#openLocal(relative);
+    if (!handle) return { file, sha256: null };
+    const hash = createHash('sha256');
+    let bytes = 0;
+    try {
+      for await (const chunk of this.#localChunks(handle, { reuseBuffer: true })) {
+        hash.update(chunk);
+        bytes += chunk.length;
+      }
+    } finally {
+      await handle.close();
+    }
+    return { file, sha256: hash.digest('hex'), bytes, mode };
   }
 
   async download(relative, expectedLocalSha256) {
     relative = safePath(relative, this.config.extra);
     return this.#withWrite(() => this.withClient(async client => {
-      const remote = await this.readRemote(client, relative);
-      if (!remote) throw new UserError('Remote file does not exist.');
+      const entry = await this.#remoteEntry(client, relative);
+      if (!entry) throw new UserError('Remote file does not exist.');
       const local = await this.localFile(relative);
-      const remoteSha256 = sha256(remote);
-      const localSha256 = local.data === null ? null : sha256(local.data);
-      if (localSha256 === remoteSha256) return { path: relative, status: 'unchanged', sha256: remoteSha256, bytes: remote.length };
-      if (localSha256 !== null && expectedLocalSha256 !== localSha256) {
-        throw new UserError(`Local file differs. Its SHA-256 is ${localSha256}; supply expectedLocalSha256 to replace it.`);
+      if (local.sha256 !== null && expectedLocalSha256 !== local.sha256) {
+        const remote = await this.#readRemote(client, relative, entry);
+        const latest = await this.localFile(relative);
+        if (latest.sha256 === remote.sha256) return { path: relative, status: 'unchanged', ...remote };
+        if (latest.sha256 === null) throw new UserError('Local file changed during download; retry after reviewing it.');
+        throw new UserError(`Local file differs. Its SHA-256 is ${latest.sha256}; supply expectedLocalSha256 to replace it.`);
       }
       await fs.mkdir(path.dirname(local.file), { recursive: true });
       await localPath(this.config.localRoot, relative, this.config.extra);
       const temp = path.join(path.dirname(local.file), `.mcp-download-${randomUUID()}.tmp`);
       const handle = await fs.open(temp, 'wx', 0o600);
+      let committed = false;
       try {
-        try { await handle.writeFile(remote); }
+        let remote;
+        try { remote = await this.#readRemote(client, relative, entry, handle); }
         finally { await handle.close(); }
         const latest = await this.localFile(relative);
-        if ((latest.data === null ? null : sha256(latest.data)) !== localSha256) {
+        if (latest.sha256 === remote.sha256) return { path: relative, status: 'unchanged', ...remote };
+        if (latest.sha256 !== local.sha256) {
           throw new UserError('Local file changed during download; retry after reviewing it.');
         }
         if (latest.mode !== undefined && process.platform !== 'win32') await fs.chmod(temp, latest.mode);
         await fs.rename(temp, local.file);
-      } catch (error) {
-        try { await fs.rm(temp, { force: true }); }
-        catch { throw new UserError(`Download failed and temporary local file may remain at ${path.basename(temp)}.`); }
-        throw error;
+        committed = true;
+        return { path: relative, status: 'downloaded', ...remote };
+      } finally {
+        if (!committed) {
+          try { await fs.rm(temp, { force: true }); }
+          catch { throw new UserError(`Temporary local file may remain at ${path.basename(temp)}.`); }
+        }
       }
-      return { path: relative, status: 'downloaded', sha256: remoteSha256, bytes: remote.length };
     }));
   }
 
   async previewUpload(relative) {
     relative = safePath(relative, this.config.extra);
     const local = await this.localFile(relative);
-    if (!local.data) throw new UserError('Local file does not exist.');
+    if (local.sha256 === null) throw new UserError('Local file does not exist.');
     return this.withClient(async client => {
       const remote = await this.readRemote(client, relative);
-      const localSha256 = sha256(local.data);
-      const remoteSha256 = remote === null ? null : sha256(remote);
+      const localSha256 = local.sha256;
+      const remoteSha256 = remote?.sha256 ?? null;
       const changed = localSha256 !== remoteSha256;
       const token = changed ? randomUUID() : null;
       if (token) {
         if (this.previews.size >= 100) this.previews.delete(this.previews.keys().next().value);
         this.previews.set(token, { relative, localSha256, remoteSha256, expires: Date.now() + 10 * 60_000 });
       }
-      return { path: relative, changed, localSha256, remoteSha256, localBytes: local.data.length, remoteBytes: remote?.length ?? null, uploadToken: token };
+      return { path: relative, changed, localSha256, remoteSha256, localBytes: local.bytes, remoteBytes: remote?.bytes ?? null, uploadToken: token };
     });
   }
 
@@ -241,21 +291,28 @@ export class FtpWorkspace {
     if (!preview || preview.relative !== relative || preview.expires < Date.now()) throw new UserError('Run remote_preview_upload again; its token is missing or expired.');
     this.previews.delete(token);
     const local = await this.localFile(relative);
-    if (!local.data || sha256(local.data) !== preview.localSha256) throw new UserError('Local file changed since the preview.');
+    if (local.sha256 !== preview.localSha256) throw new UserError('Local file changed since the preview.');
     return this.withClient(async client => {
       const remote = await this.readRemote(client, relative);
-      if ((remote === null ? null : sha256(remote)) !== preview.remoteSha256) throw new UserError('Remote file changed since the preview.');
+      if ((remote?.sha256 ?? null) !== preview.remoteSha256) throw new UserError('Remote file changed since the preview.');
       const parent = path.posix.dirname(relative);
       const staged = path.posix.join(parent === '.' ? '' : parent, `.mcp-upload-${randomUUID()}.tmp`);
       let backup = null;
       try {
-        await client.uploadFrom(local.data, staged);
-        const stagedData = await this.readRemote(client, staged);
-        if (!stagedData || sha256(stagedData) !== preview.localSha256) throw new UserError('Staged upload verification failed.');
+        const { handle } = await this.#openLocal(relative);
+        if (!handle) throw new UserError('Local file changed during upload.');
+        const source = Readable.from(this.#localChunks(handle), { objectMode: false });
+        try { await client.uploadFrom(source, staged); }
+        finally {
+          source.destroy();
+          await handle.close();
+        }
+        const stagedFile = await this.readRemote(client, staged);
+        if (stagedFile?.sha256 !== preview.localSha256) throw new UserError('Staged upload verification failed.');
         const latestLocal = await this.localFile(relative);
-        if (!latestLocal.data || sha256(latestLocal.data) !== preview.localSha256) throw new UserError('Local file changed during upload.');
+        if (latestLocal.sha256 !== preview.localSha256) throw new UserError('Local file changed during upload.');
         const latestRemote = await this.readRemote(client, relative);
-        if ((latestRemote === null ? null : sha256(latestRemote)) !== preview.remoteSha256) throw new UserError('Remote file changed during upload.');
+        if ((latestRemote?.sha256 ?? null) !== preview.remoteSha256) throw new UserError('Remote file changed during upload.');
         backup = await client.rename(staged, relative, latestRemote !== null);
       } catch (error) {
         try {
@@ -270,13 +327,13 @@ export class FtpWorkspace {
       let uploaded;
       try { uploaded = await this.readRemote(client, relative); }
       catch { throw new UserError(`Upload rename completed, but verification failed; inspect the remote file before retrying.${recovery}`); }
-      if (!uploaded || sha256(uploaded) !== preview.localSha256) throw new UserError(`Upload verification failed; inspect the remote file before retrying.${recovery}`);
+      if (uploaded?.sha256 !== preview.localSha256) throw new UserError(`Upload verification failed; inspect the remote file before retrying.${recovery}`);
       let warning;
       if (backup) {
         try { await client.remove(backup); }
         catch { warning = `Upload succeeded, but the previous version remains at ${backup}; remove it manually.`; }
       }
-      return { path: relative, status: 'uploaded', sha256: preview.localSha256, bytes: local.data.length, ...(warning ? { warning } : {}) };
+      return { path: relative, status: 'uploaded', ...uploaded, ...(warning ? { warning } : {}) };
     });
   }
 }

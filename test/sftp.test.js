@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { Writable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { loadConfig } from '../src/config.js';
@@ -103,9 +103,9 @@ test('SFTP transfers time out on inactivity, not on total duration', async () =>
   const { sink, data } = collector();
   await transport.downloadTo(sink, 'slow.bin');
   assert.deepEqual(data(), Buffer.concat(slow));
-  const upload = Buffer.alloc(6 * 64 * 1024, 7);
-  await transport.uploadFrom(upload, 'up.bin');
-  assert.deepEqual(stored.get('/project/up.bin'), upload);
+  const upload = Array.from({ length: 6 }, () => Buffer.alloc(64 * 1024, 7));
+  await transport.uploadFrom(Readable.from(upload), 'up.bin');
+  assert.deepEqual(stored.get('/project/up.bin'), Buffer.concat(upload));
   assert.equal(destroyed, 0);
 
   for (const stalled of [
@@ -119,7 +119,7 @@ test('SFTP transfers time out on inactivity, not on total duration', async () =>
       ...stalled
     });
     await stuck.cd('/project');
-    const transfer = stalled.get ? stuck.downloadTo(collector().sink, 'x') : stuck.uploadFrom(Buffer.from('x'), 'x');
+    const transfer = stalled.get ? stuck.downloadTo(collector().sink, 'x') : stuck.uploadFrom(Readable.from([Buffer.from('x')]), 'x');
     await assert.rejects(transfer, /SFTP (download|upload) timed out after 60 ms without progress/);
     assert.equal(closed, 1);
   }

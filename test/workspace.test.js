@@ -29,7 +29,7 @@ function fakeClient(files) {
       return [...entries.values()];
     },
     async downloadTo(target, name) { target.end(files.get(name)); await once(target, 'finish'); },
-    async uploadFrom(source, name) { files.set(name, Buffer.from(source)); },
+    async uploadFrom(source, name) { files.set(name, Buffer.concat(await source.toArray())); },
     async rename(from, to) { files.set(to, files.get(from)); files.delete(from); },
     async remove(name) { files.delete(name); }
   };
@@ -137,9 +137,54 @@ test('download enforces the byte cap even when the remote listing understates si
   const fake = fakeClient(files);
   const listed = fake.list;
   fake.list = async dir => (await listed(dir)).map(item => ({ ...item, size: 1 }));
+  fake.downloadTo = async (target, name) => {
+    const data = files.get(name);
+    const done = once(target, 'finish');
+    target.write(data.subarray(0, 512));
+    target.end(data.subarray(512));
+    await done;
+  };
+  await fs.writeFile(path.join(root, 'too-big.txt'), 'local');
   const workspace = new FtpWorkspace({ host: 'example', port: 21, user: 'u', password: 'p', secure: false, remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
-  await assert.rejects(workspace.download('too-big.txt'), /REMOTE_MAX_FILE_BYTES/);
-  await assert.rejects(fs.stat(path.join(root, 'too-big.txt')), { code: 'ENOENT' });
+  await assert.rejects(workspace.download('too-big.txt', hash('local')), /REMOTE_MAX_FILE_BYTES/);
+  assert.equal(await fs.readFile(path.join(root, 'too-big.txt'), 'utf8'), 'local');
+  assert.deepEqual(await fs.readdir(root), ['too-big.txt']);
+});
+
+test('streamed upload rejects a local file that grows past the limit after its initial check', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const file = path.join(root, 'target.txt');
+  await fs.writeFile(file, 'replacement');
+  const files = new Map([['target.txt', Buffer.from('original')]]);
+  const fake = fakeClient(files);
+  fake.uploadFrom = async (source, name) => {
+    files.set(name, Buffer.alloc(0));
+    await fs.appendFile(file, Buffer.alloc(1024));
+    for await (const chunk of source) files.set(name, chunk);
+  };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  const preview = await workspace.previewUpload('target.txt');
+  await assert.rejects(workspace.upload('target.txt', preview.uploadToken), /REMOTE_MAX_FILE_BYTES/);
+  assert.deepEqual([...files], [['target.txt', Buffer.from('original')]]);
+});
+
+test('a short remote transfer preserves the original and removes the partial download', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const file = path.join(root, 'target.txt');
+  await fs.writeFile(file, 'local');
+  const files = new Map([['target.txt', Buffer.from('complete remote file')]]);
+  const client = fakeClient(files);
+  client.downloadTo = async target => {
+    const done = once(target, 'finish');
+    target.end('short');
+    await done;
+  };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => client);
+  await assert.rejects(workspace.download('target.txt', hash('local')), /Remote transfer ended before the listed file size/);
+  assert.equal(await fs.readFile(file, 'utf8'), 'local');
+  assert.deepEqual(await fs.readdir(root), ['target.txt']);
 });
 
 test('failed staged replacement leaves original remote bytes intact and cleans the stage', async t => {
