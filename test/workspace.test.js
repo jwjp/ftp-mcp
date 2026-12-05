@@ -244,6 +244,10 @@ test('configuration requires an existing local root and validates FTP mode', asy
   const env = { FTP_HOST: 'example.com', FTP_USER: 'u', FTP_PASS: 'p', FTP_REMOTE_ROOT: '/project', FTP_LOCAL_ROOT: root };
   assert.equal(loadConfig(env).secure, true);
   assert.equal(loadConfig(env).port, 21);
+  assert.match(loadConfig(env).warnings.join('\n'), /REMOTE_PROTOCOL is not set; using explicit FTPS/);
+  assert.deepEqual(loadConfig({ ...env, FTP_SECURE: 'true' }).warnings, []);
+  assert.deepEqual(loadConfig({ ...env, REMOTE_PROTOCOL: 'ftps' }).warnings, []);
+  assert.deepEqual(loadConfig({ ...env, REMOTE_PROTOCOL: 'ftp' }).warnings.map(w => /plain FTP/.test(w)), [true]);
   assert.equal(loadConfig({ ...env, FTP_SECURE: 'false' }).secure, false);
   assert.equal(loadConfig({ ...env, FTP_SECURE: 'implicit' }).port, 990);
   assert.equal(loadConfig({ ...env, FTP_SECURE: 'implicit', FTP_PORT: '2121' }).port, 2121);

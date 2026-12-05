@@ -66,7 +66,7 @@ export function createServer(workspace) {
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync.native(import.meta.filename) === realpathSync.native(process.argv[1])) {
   try {
     const config = loadConfig();
-    if (config.protocol === 'ftp') console.error('[ftp-workspace-mcp] Warning: plain FTP sends the password and files unencrypted. Use sftp or ftps if the server supports it.');
+    for (const warning of config.warnings) console.error(`[ftp-workspace-mcp] Warning: ${warning}`);
     const workspace = new FtpWorkspace(config);
     await serveStdio(() => createServer(workspace));
   } catch (error) {
