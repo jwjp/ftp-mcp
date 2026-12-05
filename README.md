@@ -18,6 +18,8 @@ Install the public `@jwjp/ftp-mcp` package globally. Its executable is `ftp-work
 npm install -g @jwjp/ftp-mcp
 ```
 
+The package is also listed in the [official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.jwjp/ftp-mcp) as `io.github.jwjp/ftp-mcp`. Clients that install from the registry read the configuration variables from that entry.
+
 Recent npm versions may report that install scripts for `ssh2` and `cpu-features` were blocked. Those scripts only build optional native speedups; SFTP works without them, so you can leave them blocked.
 
 Or run it from a GitHub checkout:
