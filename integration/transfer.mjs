@@ -61,7 +61,7 @@ if (protocol === 'sftp') {
   });
 }
 
-await withClient(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}, async call => {
+await withClient({ REMOTE_ALLOW_DELETE: 'true', ...(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}) }, async call => {
   async function invoke(name, args) {
     const result = await call(name, args);
     assert.ok(!result.isError, result.content[0]?.text);
@@ -74,7 +74,7 @@ await withClient(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}, async call => {
   const name = 'target.txt';
   const list = await invoke('remote_list', {});
   assert.equal(list.truncated, false);
-  assert.deepEqual(list.entries.map(entry => entry.name).sort(), ['inventory', name]);
+  assert.deepEqual(list.entries.map(entry => entry.name).sort(), ['inventory', 'obsolete.txt', name]);
   const inventory = await invoke('remote_list', { path: 'inventory' });
   assert.equal(inventory.truncated, true);
   assert.equal(inventory.entries.length, 200);
@@ -112,9 +112,16 @@ await withClient(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}, async call => {
   const freshPreview = await invoke('remote_preview_upload', { path: fresh });
   assert.deepEqual(freshPreview.createDirectories, ['new', 'new/deep']);
   assert.equal(freshPreview.remoteSha256, null);
-  assert.deepEqual((await invoke('remote_list', {})).entries.map(entry => entry.name).sort(), ['inventory', name]);
+  assert.deepEqual((await invoke('remote_list', {})).entries.map(entry => entry.name).sort(), ['inventory', 'obsolete.txt', name]);
   const freshUpload = await invoke('remote_upload', { path: fresh, uploadToken: freshPreview.uploadToken });
   assert.equal(freshUpload.status, 'uploaded');
   assert.deepEqual(freshUpload.createdDirectories, ['new', 'new/deep']);
   assert.deepEqual((await invoke('remote_list', { path: 'new/deep' })).entries.map(entry => entry.name), ['fresh.txt']);
+
+  // Delete one remote file after previewing exactly that version.
+  const deletion = await invoke('remote_preview_delete', { path: 'obsolete.txt' });
+  assert.equal(deletion.sha256, hash(Buffer.from('remove me')));
+  const deleted = await invoke('remote_delete', { path: 'obsolete.txt', deleteToken: deletion.deleteToken });
+  assert.equal(deleted.status, 'deleted');
+  assert.deepEqual((await invoke('remote_list', {})).entries.map(entry => entry.name).sort(), ['inventory', 'new', name]);
 });

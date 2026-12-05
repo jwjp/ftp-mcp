@@ -35,6 +35,7 @@ export class FtpWorkspace {
     this.config = config;
     this.clientFactory = clientFactory;
     this.previews = new Map();
+    this.deletions = new Map();
     this.pendingWrite = Promise.resolve();
   }
 
@@ -316,6 +317,43 @@ export class FtpWorkspace {
   async upload(relative, token) {
     relative = safePath(relative, this.config.extra);
     return this.#withWrite(() => this.#commitUpload(relative, token));
+  }
+
+  // Deletion is off unless REMOTE_ALLOW_DELETE is set. The preview hashes the
+  // remote file, and the token deletes only that version of it.
+  async previewDelete(relative) {
+    if (!this.config.allowDelete) throw new UserError('Remote deletion is disabled; set REMOTE_ALLOW_DELETE=true to enable it.');
+    relative = safePath(relative, this.config.extra);
+    return this.withClient(async client => {
+      const remote = await this.readRemote(client, relative);
+      if (!remote) throw new UserError('Remote file does not exist.');
+      const token = randomUUID();
+      if (this.deletions.size >= 100) this.deletions.delete(this.deletions.keys().next().value);
+      this.deletions.set(token, { relative, ...remote, expires: Date.now() + 10 * 60_000 });
+      return { path: relative, ...remote, deleteToken: token };
+    });
+  }
+
+  async delete(relative, token) {
+    if (!this.config.allowDelete) throw new UserError('Remote deletion is disabled; set REMOTE_ALLOW_DELETE=true to enable it.');
+    relative = safePath(relative, this.config.extra);
+    return this.#withWrite(() => {
+      const preview = this.deletions.get(token);
+      if (!preview || preview.relative !== relative || preview.expires < Date.now()) throw new UserError('Run remote_preview_delete again; its token is missing or expired.');
+      this.deletions.delete(token);
+      return this.withClient(async client => {
+        // Delete only the version the preview showed. Another writer can
+        // still change the file between this check and the deletion.
+        const current = await this.readRemote(client, relative);
+        if (current?.sha256 !== preview.sha256) throw new UserError('Remote file changed since the preview.');
+        await client.remove(relative);
+        let remaining;
+        try { remaining = await this.entry(client, relative); }
+        catch { throw new UserError('Delete was sent, but it could not be confirmed; list the directory before retrying.'); }
+        if (remaining) throw new UserError('Remote file is still present after the delete; inspect it before retrying.');
+        return { path: relative, status: 'deleted', sha256: preview.sha256, bytes: preview.bytes };
+      });
+    });
   }
 
   async #commitUpload(relative, token) {

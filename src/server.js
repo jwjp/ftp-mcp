@@ -45,6 +45,18 @@ const previewOutput = z.object({
   createDirectories: z.array(z.string()),
   uploadToken: z.string().nullable()
 });
+const deletePreviewOutput = z.object({
+  path: z.string(),
+  sha256,
+  bytes: z.number(),
+  deleteToken: z.string()
+});
+const deleteOutput = z.object({
+  path: z.string(),
+  status: z.literal('deleted'),
+  sha256,
+  bytes: z.number()
+});
 const uploadOutput = z.object({
   path: z.string(),
   status: z.literal('uploaded'),
@@ -80,7 +92,10 @@ function tool(name, workspace, fn) {
 
 export function createServer(workspace) {
   const server = new McpServer({ name: 'ftp-workspace-mcp', version }, {
-    instructions: 'Use relative paths beneath the configured roots. List or download only needed files. Call remote_preview_upload before remote_upload. There are no delete or recursive sync tools.'
+    instructions: 'Use relative paths beneath the configured roots. List or download only needed files. Call remote_preview_upload before remote_upload. '
+      + (workspace.config?.allowDelete
+        ? 'Delete a remote file only when the user asked for it: call remote_preview_delete, show the user the path, then call remote_delete. There is no recursive sync or directory deletion.'
+        : 'There are no delete or recursive sync tools.')
   });
   server.registerTool('remote_list', {
     description: `List up to ${LIST_LIMIT} allowed entries in one remote directory, sorted by name. Use an empty path for the configured root. If truncated is true, pass nextCursor as cursor with the same path.`,
@@ -106,6 +121,22 @@ export function createServer(workspace) {
     outputSchema: uploadOutput,
     annotations: { readOnlyHint: false, destructiveHint: true }
   }, tool('remote_upload', workspace, ({ path, uploadToken }) => workspace.upload(path, uploadToken)));
+  // Registered only when REMOTE_ALLOW_DELETE=true, so a client never sees
+  // the tools unless the user turned deletion on.
+  if (workspace.config?.allowDelete) {
+    server.registerTool('remote_preview_delete', {
+      description: 'Hash one remote file and issue a short-lived token for deleting exactly that version. Deletes nothing.',
+      inputSchema: z.object({ path: relativeInput }),
+      outputSchema: deletePreviewOutput,
+      annotations: { readOnlyHint: true }
+    }, tool('remote_preview_delete', workspace, ({ path }) => workspace.previewDelete(path)));
+    server.registerTool('remote_delete', {
+      description: 'Delete exactly one remote file after remote_preview_delete, only if its content still matches the preview. Use only when the user asked for the deletion. Directories are never deleted.',
+      inputSchema: z.object({ path: relativeInput, deleteToken: z.string().uuid() }),
+      outputSchema: deleteOutput,
+      annotations: { readOnlyHint: false, destructiveHint: true }
+    }, tool('remote_delete', workspace, ({ path, deleteToken }) => workspace.delete(path, deleteToken)));
+  }
   return server;
 }
 

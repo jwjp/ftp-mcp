@@ -54,6 +54,9 @@ export function loadConfig(env = process.env) {
     throw new UserError('REMOTE_IDLE_TIMEOUT_MS must be an integer between 0 and 2147483647.');
   }
 
+  const allowDelete = { true: true, false: false, undefined: false }[env.REMOTE_ALLOW_DELETE?.trim().toLowerCase()];
+  if (allowDelete === undefined) throw new UserError('REMOTE_ALLOW_DELETE must be true or false.');
+
   let sftpPrivateKeyFile = null;
   let sftpHostKeySha256 = null;
   let sftpTimeoutMs = DEFAULT_SFTP_TIMEOUT_MS;
@@ -81,7 +84,7 @@ export function loadConfig(env = process.env) {
   return {
     protocol, host, user, password, port,
     secure: protocol === 'ftps' ? true : protocol === 'ftps-implicit' ? 'implicit' : false,
-    remoteRoot: root, localRoot, extra, maxBytes, idleTimeoutMs,
+    remoteRoot: root, localRoot, extra, maxBytes, idleTimeoutMs, allowDelete,
     sftpPrivateKeyFile, sftpPassphrase: env.SFTP_PASSPHRASE,
     sftpHostKeySha256, sftpTimeoutMs, warnings
   };
