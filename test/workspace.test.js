@@ -191,6 +191,38 @@ test('FTP backup is kept until final verification and excluded from transfers', 
   }
 });
 
+test('failed FTP replacement reports recovery paths even if rollback and cleanup both fail', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'a.php'), 'new');
+  for (const loseBackupMoveReply of [true, false]) {
+    const files = new Map([['a.php', Buffer.from('old')]]);
+    const fake = fakeClient(files);
+    const rename = fake.rename;
+    const transport = new FtpTransport({}, {
+      async rename(from, to) {
+        if (to === 'a.php') throw new Error('rename refused');
+        await rename(from, to);
+        if (loseBackupMoveReply) throw new Error('backup move reply lost');
+      }
+    });
+    fake.rename = transport.rename.bind(transport);
+    fake.remove = async () => { throw new Error('cleanup refused'); };
+    const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+    const preview = await workspace.previewUpload('a.php');
+    await assert.rejects(workspace.upload('a.php', preview.uploadToken), error => {
+      const backup = [...files.keys()].find(name => name.startsWith('.mcp-backup-'));
+      const stage = [...files.keys()].find(name => name.startsWith('.mcp-upload-'));
+      assert.match(error.message, loseBackupMoveReply ? /Could not confirm the FTP backup move/ : /Upload replacement failed/);
+      assert.ok(backup && error.message.includes(backup));
+      assert.ok(stage && error.message.includes(stage));
+      assert.equal(files.get(backup).toString(), 'old');
+      assert.equal(files.get(stage).toString(), 'new');
+      return true;
+    });
+  }
+});
+
 test('configuration requires an existing local root and validates FTP mode', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
