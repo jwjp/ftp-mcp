@@ -212,12 +212,14 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync.native(import
       } finally {
         await workspace.close();
       }
-      process.exit(0);
+      // Nothing keeps the process running now. It is left to end by itself:
+      // process.exit() could cut off output still on its way to a pipe.
+    } else {
+      // The client closes stdin to end the session. Close the idle remote
+      // connection then, or its socket would keep the process running.
+      for (const event of ['end', 'close']) process.stdin.once(event, () => { workspace.close(); });
+      await serveStdio(() => createServer(workspace));
     }
-    // The client closes stdin to end the session. Close the idle remote
-    // connection then, or its socket would keep the process running.
-    for (const event of ['end', 'close']) process.stdin.once(event, () => { workspace.close(); });
-    await serveStdio(() => createServer(workspace));
   } catch (error) {
     console.error(error instanceof UserError ? error.message : 'Failed to start remote MCP server.');
     process.exitCode = 1;
