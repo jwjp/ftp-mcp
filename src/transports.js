@@ -13,13 +13,14 @@ import { UserError } from './paths.js';
 // before it is closed and replaced.
 export const PING_TIMEOUT_MS = 5_000;
 
-// ssh2 sets a new file's mode explicitly after opening it, 0666 by default,
-// which bypasses the server's umask and leaves the file world-writable.
-// The staged file is private, so other accounts on the server cannot read a
-// replacement for a private file while it is uploaded and verified. Before
-// the rename it gets the previous file's mode, or this one if it is new.
+// An SFTP upload asks for a file anyone may read and write, as other clients
+// do, and the server's umask takes away what its administrator does not
+// allow. The mode the server then reports is the one a new file ends up with.
+// Until the rename the staged file is private, so other accounts on the
+// server cannot read a replacement for a private file while it is uploaded
+// and verified.
+export const SFTP_CREATE_MODE = 0o666;
 export const SFTP_STAGE_MODE = 0o600;
-export const SFTP_NEW_FILE_MODE = 0o644;
 
 // Node.js TLS verification failures, such as DEPTH_ZERO_SELF_SIGNED_CERT,
 // CERT_HAS_EXPIRED, or ERR_TLS_CERT_ALTNAME_INVALID.
@@ -161,8 +162,8 @@ export class FtpTransport {
 
 export class SftpTransport {
   #timeoutError = null;
-  // FTP has no such setting: its server decides the mode of a new file.
-  newFileMode = SFTP_NEW_FILE_MODE;
+  // The last staged upload and the mode the server first gave its file.
+  #created = null;
 
   constructor(config, client = new SftpClient('ftp-workspace-mcp', { error() {}, end() {}, close() {} })) {
     this.config = config;
@@ -248,17 +249,41 @@ export class SftpTransport {
       counted?.destroy();
     }
   }
+  #request(method, ...args) {
+    return new Promise((resolve, reject) => {
+      this.client.sftp[method](...args, (error, value) => error ? reject(error) : resolve(value));
+    });
+  }
+  // The mode the server gave a file just created, which is then made
+  // private. Null if the server does not report the mode or refuses the
+  // change: the file then keeps the server's mode.
+  async #makePrivate(handle) {
+    try {
+      const { mode } = await this.#request('fstat', handle);
+      if (!Number.isInteger(mode)) return null;
+      await this.#request('fchmod', handle, SFTP_STAGE_MODE);
+      return mode & 0o777;
+    } catch { return null; }
+  }
+  // The mode for a new file uploaded as `relative`, or null to leave it.
+  newFileMode(relative) { return this.#created?.relative === relative ? this.#created.mode : null; }
   async uploadFrom(source, relative) {
     let counted;
+    const target = this.remote(relative);
     try {
-      await this.#run('upload', progress => {
+      await this.#run('upload', async progress => {
+        // ssh2's own write stream would set the mode to exactly what it asked
+        // for, past the umask, so the file is opened here and handed over.
+        // The name is new, and an exclusive open refuses one that exists.
+        const handle = await this.#request('open', target, 'wx', SFTP_CREATE_MODE);
+        this.#created = { relative, mode: await this.#makePrivate(handle) };
         counted = Readable.from((async function* () {
           for await (const chunk of source) {
             progress();
             yield chunk;
           }
         })(), { objectMode: false });
-        return this.client.put(counted, this.remote(relative), { writeStreamOptions: { mode: SFTP_STAGE_MODE } });
+        return this.client.put(counted, target, { writeStreamOptions: { handle } });
       });
     } catch (error) {
       throw source.errored ?? error;

@@ -2,10 +2,12 @@
 // The remote root is a local directory here, so the checks read permission
 // bits and leftover files from disk instead of trusting the server's listing.
 //
-// Usage: node verify.mjs <ftp|sftp> <port> <overwrite|refuse>
+// Usage: node verify.mjs <ftp|sftp> <port> <overwrite|refuse> [new file mode]
 //   overwrite: the server renames over an existing file.
 //   refuse:    the server rejects that rename (FTP only), so a replacement
 //              moves the original aside first.
+//   new file mode: what the server's umask gives a new file, in octal
+//              (default 644).
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -15,7 +17,7 @@ import { loadConfig } from '../../src/config.js';
 import { createTransport } from '../../src/transports.js';
 import { FtpWorkspace } from '../../src/workspace.js';
 
-const [protocol, port, scenario] = process.argv.slice(2);
+const [protocol, port, scenario, newFileMode = '644'] = process.argv.slice(2);
 const modeOf = async file => (await fs.stat(file)).mode & 0o777;
 const read = file => fs.readFile(file, 'utf8');
 
@@ -91,12 +93,13 @@ async function verify() {
   assert.equal(await read(`${remote}/target.txt`), 'new content');
   assert.equal(await modeOf(`${remote}/target.txt`), 0o600);
 
-  // A new file is not left writable by other accounts on the server.
+  // A new file gets the mode the server's umask allows, as it would from
+  // any other client, and not the private mode it was staged with.
   await fs.mkdir(`${local}/new/deep`, { recursive: true });
   await fs.writeFile(`${local}/new/deep/fresh.txt`, 'fresh');
   const created = await put('new/deep/fresh.txt');
   assert.deepEqual(created.createdDirectories, ['new', 'new/deep']);
-  assert.equal(await modeOf(`${remote}/new/deep/fresh.txt`), 0o644);
+  assert.equal((await modeOf(`${remote}/new/deep/fresh.txt`)).toString(8), newFileMode);
 
   // Names a server could misread as options, separators, or another encoding.
   for (const directory of directories) {
@@ -133,4 +136,4 @@ async function verify() {
 }
 
 await verify();
-console.log(`${protocol} (${scenario}): verified permissions, replacements, new files, unusual names, symlinks, and deletion`);
+console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, new files, unusual names, symlinks, and deletion`);

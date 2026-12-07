@@ -55,6 +55,15 @@ else
   exit 1
 fi
 
-/usr/sbin/sshd -p 2222 -o PasswordAuthentication=yes -o HostKey=/etc/ssh/ssh_host_ed25519_key
-wait_for 2222
-SFTP_HOST_KEY_SHA256="$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')" verify sftp 2222 overwrite
+# A new file gets the mode the server's umask allows: readable by all,
+# writable by the group as well, or private.
+export SFTP_HOST_KEY_SHA256="$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')"
+for modes in 022:644 002:664 077:600; do
+  sed -i "s|^Subsystem.*|Subsystem sftp internal-sftp -u ${modes%:*}|" /etc/ssh/sshd_config
+  /usr/sbin/sshd -D -p 2222 -o PasswordAuthentication=yes -o HostKey=/etc/ssh/ssh_host_ed25519_key &
+  server=$!
+  wait_for 2222
+  verify sftp 2222 overwrite "${modes#*:}"
+  kill "$server"
+  wait "$server" || true
+done

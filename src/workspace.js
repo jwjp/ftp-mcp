@@ -529,13 +529,13 @@ export class FtpWorkspace {
   // permissions. Give the staged file the target's permission bits before the
   // rename, so a private file such as a 0600 configuration stays private.
   // Without a target, the file is new: a transport that stages privately
-  // names the mode it should end up with, and others leave the server's.
+  // names the mode the server gave it at first, and others leave the server's.
   // An FTP listing already carries the permission bits, so the entries read
   // during this upload answer without another LIST. Other transports, and
   // listings without bits, ask the server.
   async #setMode(client, relative, target, staged) {
     const modeOf = async ({ relative, entry }) => client.modeFromListing?.(entry) ?? client.mode(relative);
-    const mode = target ? await modeOf(target) : client.newFileMode ?? null;
+    const mode = target ? await modeOf(target) : client.newFileMode?.(staged.relative) ?? null;
     if (mode === null || mode === await modeOf(staged)) return null;
     try { await client.chmod(staged.relative, mode); }
     catch {
