@@ -166,7 +166,9 @@ function rawFiles(modes = new Map(), umask = 0o022) {
       callback(null, handle);
     },
     fstat(handle, callback) { callback(null, { mode: 0o100000 | modes.get(paths.get(handle)) }); },
-    fchmod(handle, mode, callback) { modes.set(paths.get(handle), mode); callback(); }
+    fchmod(handle, mode, callback) { modes.set(paths.get(handle), mode); callback(); },
+    stat(remote, callback) { callback(null, { mode: 0o100000 | modes.get(remote) }); },
+    chmod(remote, mode, callback) { modes.set(remote, mode); callback(); }
   };
 }
 
@@ -255,7 +257,7 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   assert.equal(modes.get('/project/src/c.php'), 0o600);
   // A server that cannot make the open file private keeps its own mode for
   // it, which is also where a new file should end up.
-  raw.fchmod = (_handle, _mode, callback) => callback(new Error('unsupported'));
+  raw.fchmod = raw.chmod = (_file, _mode, callback) => callback(new Error('unsupported'));
   await fs.writeFile(path.join(local, 'src', 'd.php'), 'never private');
   const open = await workspace.previewUpload('src/d.php');
   assert.equal((await workspace.upload('src/d.php', open.uploadToken)).warning, undefined);

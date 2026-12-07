@@ -87,20 +87,25 @@ export class FtpTransport {
       return null;
     }
     // Renaming over the target keeps its name present throughout, on servers
-    // that allow it.
+    // that allow it. The two commands of a rename are sent separately, as
+    // basic-ftp's rename() sends them, to tell which one the server refused.
+    let refusedTarget = false;
     try {
-      await this.client.rename(from, to);
+      await this.client.send(`RNFR ${await this.client.protectWhitespace(from)}`);
+      refusedTarget = true;
+      await this.client.send(`RNTO ${await this.client.protectWhitespace(to)}`);
       return null;
     } catch (error) {
-      // A numeric code is the server's own reply to RNFR or RNTO, so the
-      // rename did not happen. Anything else, such as a timeout, leaves the
-      // result unknown.
+      // A numeric code is the server's own reply, so the rename did not
+      // happen. Anything else, such as a timeout, leaves the result unknown.
       if (typeof error?.code !== 'number') {
         throw new UserError(`FTP replacement could not be confirmed; inspect ${to} before retrying.`, { cause: error });
       }
-      // 4xx is a temporary condition, such as a busy file or a closing
-      // connection, and the same rename may succeed later.
-      if (error.code < 500) {
+      // Only a permanent refusal of RNTO suggests that the server does not
+      // rename over an existing file. A refused RNFR is about the staged
+      // file, and 4xx is a temporary condition, such as a busy file or a
+      // closing connection. Moving the original aside would not help either.
+      if (!refusedTarget || error.code < 500) {
         throw new UserError(`The FTP server rejected the rename (${error.code}); ${to} was not replaced.`, { cause: error });
       }
     }
@@ -255,13 +260,15 @@ export class SftpTransport {
     });
   }
   // The mode the server gave a file just created, which is then made
-  // private. Null if the server does not report the mode or refuses the
-  // change: the file then keeps the server's mode.
-  async #makePrivate(handle) {
+  // private. A server without the requests for an open file is asked by
+  // path. Null if the server does not report the mode or refuses the change,
+  // as one without Unix permissions does: the file then keeps the server's
+  // mode, and replacing a private file ends with a warning about it.
+  async #makePrivate(handle, target) {
     try {
-      const { mode } = await this.#request('fstat', handle);
+      const { mode } = await this.#request('fstat', handle).catch(() => this.#request('stat', target));
       if (!Number.isInteger(mode)) return null;
-      await this.#request('fchmod', handle, SFTP_STAGE_MODE);
+      await this.#request('fchmod', handle, SFTP_STAGE_MODE).catch(() => this.#request('chmod', target, SFTP_STAGE_MODE));
       return mode & 0o777;
     } catch { return null; }
   }
@@ -276,7 +283,7 @@ export class SftpTransport {
         // for, past the umask, so the file is opened here and handed over.
         // The name is new, and an exclusive open refuses one that exists.
         const handle = await this.#request('open', target, 'wx', SFTP_CREATE_MODE);
-        this.#created = { relative, mode: await this.#makePrivate(handle) };
+        this.#created = { relative, mode: await this.#makePrivate(handle, target) };
         counted = Readable.from((async function* () {
           for await (const chunk of source) {
             progress();
