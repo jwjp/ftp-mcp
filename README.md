@@ -54,6 +54,14 @@ Set the following variables in the environment that launches the MCP server. Kee
 
 SFTP is SSH File Transfer Protocol, not FTP over TLS. For SFTP, get the SSH host key fingerprint from your hosting provider or another trusted channel before connecting. The server rejects a mismatched host key. FTP sends credentials in plaintext; use SFTP or FTPS if available. The server prints a warning to stderr when it starts with plain FTP. FTPS certificate verification remains enabled.
 
+To test the settings without an MCP client, run the server with `--check` in a terminal that has the variables set:
+
+```sh
+ftp-workspace-mcp --check
+```
+
+It connects, lists the remote root, prints what it found, and changes nothing. On failure it prints what to fix, or the server's own error, and exits with status 1.
+
 The former `FTP_*` variables still work for existing FTP/FTPS configurations. A missing `REMOTE_PROTOCOL` follows the old `FTP_SECURE` setting (`true` → `ftps`, `false` → `ftp`, `implicit` → `ftps-implicit`). If neither is set, the server uses `ftps` and prints a warning to stderr at startup. New configurations should use the `REMOTE_*` names and explicitly set the protocol.
 
 The built-in exclusion list blocks these names anywhere in the path: version control (`.git`, `.hg`), `.env` and `.env.*`, `vendor`, `node_modules`, credential files (`.ssh`, `.netrc`, `.git-credentials`, `.htpasswd`, `.npmrc`, `.pypirc`, `.pgpass`), and agent, editor, or MCP configuration (`.mcp.json`, `.claude`, `.codex`, `.cursor`, `.gemini`, `.vscode`). Configuration is excluded because a downloaded file could make a local agent or editor run commands, for example through an MCP server definition, a task that runs when the folder opens, or a Mercurial hook. Credential files are excluded so an upload cannot publish a token. There is no setting to allow a built-in exclusion. Extra entries match a name segment or an exact relative path and its descendants, case-insensitively. Review exclusions for each project. Install dependencies or build generated files locally when appropriate.
