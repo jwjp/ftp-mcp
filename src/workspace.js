@@ -4,7 +4,7 @@ import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { FileType } from 'basic-ftp';
 import { DEFAULT_IDLE_TIMEOUT_MS } from './config.js';
-import { localPath, safePath, UserError } from './paths.js';
+import { isRemoteTransferFile, localPath, safePath, UserError } from './paths.js';
 import { createTransport } from './transports.js';
 
 const CHUNK_BYTES = 64 * 1024;
@@ -173,7 +173,12 @@ export class FtpWorkspace {
         const entry = await this.entry(client, relative);
         if (!entry || entry.type !== FileType.Directory) throw new UserError('Remote directory does not exist.');
       }
-      const allowed = (await client.list(relative || '.'))
+      const listing = await client.list(relative || '.');
+      // An interrupted upload can leave its temporary file, or the previous
+      // version of the target under a backup name. The tools exclude both, so
+      // without this nobody would learn that they exist.
+      const leftovers = listing.filter(item => item.type === FileType.File && isRemoteTransferFile(item.name)).map(item => item.name).sort();
+      const allowed = listing
         .filter(item => item.name > cursor && !item.name.includes('/') && !safeExcluded(relative, item.name, this.config.extra) && item.type !== FileType.SymbolicLink)
         .sort((a, b) => a.name < b.name ? -1 : Number(a.name > b.name));
       const page = allowed.slice(0, LIST_LIMIT);
@@ -182,7 +187,8 @@ export class FtpWorkspace {
         // A listing a server could not parse yields NaN, which JSON writes as null.
         entries: page.map(item => ({ name: item.name, type: item.type === FileType.Directory ? 'directory' : 'file', size: Number.isFinite(item.size) ? item.size : null, modifiedAt: item.modifiedAt?.toISOString() ?? null })),
         truncated,
-        nextCursor: truncated ? page.at(-1).name : null
+        nextCursor: truncated ? page.at(-1).name : null,
+        ...(leftovers.length ? { leftovers } : {})
       };
     });
   }
