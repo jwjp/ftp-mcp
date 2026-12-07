@@ -94,6 +94,12 @@
           "format": "number"
         },
         {
+          "name": "REMOTE_FTP_REPLACE_MODE",
+          "description": "FTP/FTPS replacement: direct RNTO overwrite (default) or backup with a temporary target-name gap",
+          "choices": ["direct", "backup"],
+          "default": "direct"
+        },
+        {
           "name": "REMOTE_ALLOW_DELETE",
           "description": "true adds tools that delete one previewed remote file (default false)",
           "choices": [

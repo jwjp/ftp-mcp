@@ -13,6 +13,11 @@ import { UserError } from './paths.js';
 // before it is closed and replaced.
 export const PING_TIMEOUT_MS = 5_000;
 
+// ssh2 sets a new file's mode explicitly after opening it, 0666 by default,
+// which bypasses the server's umask and leaves the file world-writable. A
+// replacement gets the previous file's mode afterwards; a new file keeps this.
+export const SFTP_NEW_FILE_MODE = 0o644;
+
 // Node.js TLS verification failures, such as DEPTH_ZERO_SELF_SIGNED_CERT,
 // CERT_HAS_EXPIRED, or ERR_TLS_CERT_ALTNAME_INVALID.
 const TLS_TRUST_ERROR = /CERT|SELF_SIGNED|UNABLE_TO_(GET|VERIFY)/u;
@@ -75,6 +80,21 @@ export class FtpTransport {
   async rename(from, to, replace) {
     if (!replace) {
       await this.client.rename(from, to);
+      return null;
+    }
+    // A direct RNTO preserves the target name on servers that atomically
+    // overwrite an existing file. Never move the old target out of the way
+    // unless the operator explicitly selected the gap-prone backup mode.
+    if (this.config.ftpReplaceMode !== 'backup') {
+      try { await this.client.rename(from, to); }
+      catch (error) {
+        // A numeric code is the server's own reply, so the rename did not
+        // happen. Anything else, such as a timeout, leaves the result unknown.
+        if (typeof error?.code === 'number') {
+          throw new UserError(`The FTP server refused to rename over the existing file (${error.code}); ${to} was not replaced. If the server does not allow overwriting by rename, set REMOTE_FTP_REPLACE_MODE=backup, which leaves a brief interval when the target name is absent.`, { cause: error });
+        }
+        throw new UserError(`Direct FTP replacement could not be confirmed; inspect ${to} before retrying.`, { cause: error });
+      }
       return null;
     }
     // FTP RNTO often refuses an existing destination. Keep the original under
@@ -228,7 +248,7 @@ export class SftpTransport {
             yield chunk;
           }
         })(), { objectMode: false });
-        return this.client.put(counted, this.remote(relative));
+        return this.client.put(counted, this.remote(relative), { writeStreamOptions: { mode: SFTP_NEW_FILE_MODE } });
       });
     } catch (error) {
       throw source.errored ?? error;

@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import errno
 import hashlib
 import logging
 import os
@@ -23,6 +24,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from paramiko.sftp import CMD_INIT, CMD_VERSION
 from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.filesystems import AbstractedFS
 from pyftpdlib.handlers import FTPHandler, TLS_FTPHandler
 from pyftpdlib.servers import FTPServer
 
@@ -58,8 +60,23 @@ class ImplicitTLSHandler(TLS_FTPHandler):
         self.secure_connection(self.ssl_context)
 
 
+class OverwritingFS(AbstractedFS):
+    # Model FTP servers whose RNTO replaces the destination in one filesystem
+    # operation. The default pyftpdlib filesystem uses os.rename, which refuses
+    # an existing destination on Windows.
+    def rename(self, src, dst):
+        os.replace(src, dst)
+
+
+class NoOverwriteFS(AbstractedFS):
+    def rename(self, src, dst):
+        if os.path.exists(dst):
+            raise FileExistsError(errno.EEXIST, "destination exists", dst)
+        os.rename(src, dst)
+
+
 @contextmanager
-def serve_ftp(protocol, remote):
+def serve_ftp(protocol, remote, direct_overwrite=True):
     authorizer = DummyAuthorizer()
     authorizer.add_user("fixture", "fixture-password", str(remote), perm="elradfmwM")
     handlers = {"ftp": FTPHandler, "ftps": TLS_FTPHandler, "ftps-implicit": ImplicitTLSHandler}
@@ -68,6 +85,7 @@ def serve_ftp(protocol, remote):
         pass
 
     Handler.authorizer = authorizer
+    Handler.abstracted_fs = OverwritingFS if direct_overwrite else NoOverwriteFS
     cert = ""
     if protocol != "ftp":
         cert, key = tls_credentials(remote.parent)
@@ -215,7 +233,7 @@ def serve_sftp(remote):
         yield listener.getsockname()[1], str(key_file), fingerprint, ""
 
 
-def run(protocol, cli=""):
+def run(protocol, cli="", replace_mode="direct"):
     with tempfile.TemporaryDirectory(prefix="ftp-mcp-integration-") as directory:
         root = Path(directory).resolve()
         remote, local = root / "remote", root / "local"
@@ -236,10 +254,10 @@ def run(protocol, cli=""):
             (inventory / f"item-{index}.txt").touch()
         if protocol == "sftp":
             (inventory / "item-0.txt").write_bytes(b"x" * 192 * 1024)
-        fixture = serve_sftp(remote) if protocol == "sftp" else serve_ftp(protocol, remote)
+        fixture = serve_sftp(remote) if protocol == "sftp" else serve_ftp(protocol, remote, replace_mode == "direct")
         with fixture as (port, key, fingerprint, cert):
             subprocess.run(
-                ["node", str(DRIVER), protocol, str(port), str(local), key, fingerprint, cert, cli],
+                ["node", str(DRIVER), protocol, str(port), str(local), key, fingerprint, cert, cli, replace_mode],
                 check=True,
                 timeout=45,
             )
@@ -249,7 +267,25 @@ def run(protocol, cli=""):
             assert sorted(item.name for item in remote.iterdir()) == ["inventory", "new", "target.txt"]
             assert [item.name for item in (remote / "new").iterdir()] == ["deep"]
             assert (remote / "new" / "deep" / "fresh.txt").read_bytes() == b"in a new directory"
-    print(f"{protocol}: verified transfer, clean replacement, new directories, and deletion", flush=True)
+    print(f"{protocol} ({replace_mode}): verified transfer, clean replacement, new directories, and deletion", flush=True)
+
+
+def run_direct_refusal(protocol, cli=""):
+    with tempfile.TemporaryDirectory(prefix="ftp-mcp-refusal-") as directory:
+        root = Path(directory).resolve()
+        remote, local = root / "remote", root / "local"
+        remote.mkdir()
+        local.mkdir()
+        (remote / "target.txt").write_bytes(b"original")
+        with serve_ftp(protocol, remote, direct_overwrite=False) as (port, _, _, cert):
+            subprocess.run(
+                ["node", str(DRIVER), protocol, str(port), str(local), "", "", cert, cli, "refuse"],
+                check=True,
+                timeout=45,
+            )
+            assert (remote / "target.txt").read_bytes() == b"original"
+            assert [item.name for item in remote.iterdir()] == ["target.txt"]
+    print(f"{protocol}: direct overwrite refusal preserved the original", flush=True)
 
 
 def main():
@@ -272,6 +308,9 @@ def main():
             cli = str(install / "node_modules" / ".bin" / executable)
         for mode in ("ftp", "ftps", "ftps-implicit", "sftp"):
             run(mode, cli)
+            if mode != "sftp":
+                run(mode, cli, "backup")
+                run_direct_refusal(mode, cli)
 
 
 if __name__ == "__main__":

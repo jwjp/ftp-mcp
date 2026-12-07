@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
-const [protocol, port, localRoot, key = '', fingerprint = '', ca = '', cli = ''] = process.argv.slice(2);
+const [protocol, port, localRoot, key = '', fingerprint = '', ca = '', cli = '', replaceMode = 'direct'] = process.argv.slice(2);
 const serverFile = fileURLToPath(new URL('../src/server.js', import.meta.url));
 
 async function withClient(overrides, action) {
@@ -22,6 +22,7 @@ async function withClient(overrides, action) {
       REMOTE_PASSWORD: protocol === 'sftp' ? '' : 'fixture-password',
       REMOTE_ROOT: '/',
       LOCAL_ROOT: localRoot,
+      REMOTE_FTP_REPLACE_MODE: replaceMode === 'refuse' ? 'direct' : replaceMode,
       SFTP_PRIVATE_KEY_FILE: key,
       SFTP_HOST_KEY_SHA256: fingerprint,
       ...overrides
@@ -33,6 +34,19 @@ async function withClient(overrides, action) {
   } finally {
     await client.close();
   }
+}
+
+if (replaceMode === 'refuse') {
+  await fs.writeFile(path.join(localRoot, 'target.txt'), 'replacement');
+  await withClient(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}, async call => {
+    const preview = await call('remote_preview_upload', { path: 'target.txt' });
+    assert.equal(preview.isError, undefined, preview.content[0]?.text);
+    const token = JSON.parse(preview.content[0].text).uploadToken;
+    const upload = await call('remote_upload', { path: 'target.txt', uploadToken: token });
+    assert.equal(upload.isError, true);
+    assert.match(upload.content[0].text, /^The FTP server refused to rename over the existing file \(550\); target\.txt was not replaced\./);
+  });
+  process.exit(0);
 }
 
 if (protocol !== 'ftp') {

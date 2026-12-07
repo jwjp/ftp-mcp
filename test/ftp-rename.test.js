@@ -7,7 +7,7 @@ function rejectingOverwrite(files, { failStage = false } = {}) {
     async list() { return [...files.keys()].map(name => ({ name })); },
     async rename(from, to) {
       if (!files.has(from)) throw new Error('missing source');
-      if (files.has(to)) throw new Error('destination exists');
+      if (files.has(to)) throw Object.assign(new Error('550 destination exists'), { code: 550 });
       if (failStage && from === 'stage') throw new Error('stage rename failed');
       files.set(to, files.get(from));
       files.delete(from);
@@ -17,7 +17,7 @@ function rejectingOverwrite(files, { failStage = false } = {}) {
 
 test('FTP replacement works when RNTO refuses an existing target', async () => {
   const files = new Map([['target', 'old'], ['stage', 'new']]);
-  const transport = new FtpTransport({}, rejectingOverwrite(files));
+  const transport = new FtpTransport({ ftpReplaceMode: 'backup' }, rejectingOverwrite(files));
   const backup = await transport.rename('stage', 'target', true);
   assert.match(backup, /^\.mcp-backup-/);
   assert.deepEqual([...files], [[backup, 'old'], ['target', 'new']]);
@@ -25,7 +25,7 @@ test('FTP replacement works when RNTO refuses an existing target', async () => {
 
 test('FTP replacement restores the original after a failed stage rename', async () => {
   const files = new Map([['target', 'old'], ['stage', 'new']]);
-  const transport = new FtpTransport({}, rejectingOverwrite(files, { failStage: true }));
+  const transport = new FtpTransport({ ftpReplaceMode: 'backup' }, rejectingOverwrite(files, { failStage: true }));
   await assert.rejects(transport.rename('stage', 'target', true), /stage rename failed/);
   assert.equal(files.get('target'), 'old');
   assert.equal(files.get('stage'), 'new');
@@ -42,7 +42,7 @@ test('FTP replacement preserves the target and backup when the final rename repl
     await rename(from, to);
     if (from === 'stage') throw new Error('reply lost');
   };
-  const transport = new FtpTransport({}, client);
+  const transport = new FtpTransport({ ftpReplaceMode: 'backup' }, client);
   const upload = transport.rename('stage', 'target', true);
   await assert.rejects(upload, error => {
     const backup = [...files.keys()].find(name => name.startsWith('.mcp-backup-'));
@@ -52,6 +52,40 @@ test('FTP replacement preserves the target and backup when the final rename repl
     assert.equal(files.get(backup), 'old');
     return true;
   });
+});
+
+test('direct FTP replacement keeps the target name present', async () => {
+  const files = new Map([['target', 'old'], ['stage', 'new']]);
+  const client = {
+    async rename(from, to) {
+      assert.equal(files.get(to), 'old');
+      files.set(to, files.get(from));
+      files.delete(from);
+    }
+  };
+  const transport = new FtpTransport({}, client);
+  assert.equal(await transport.rename('stage', 'target', true), null);
+  assert.deepEqual([...files], [['target', 'new']]);
+});
+
+test('direct FTP replacement refuses a server without overwrite support without moving the target', async () => {
+  const files = new Map([['target', 'old'], ['stage', 'new']]);
+  const transport = new FtpTransport({}, rejectingOverwrite(files));
+  await assert.rejects(transport.rename('stage', 'target', true), /The FTP server refused to rename over the existing file \(550\); target was not replaced\..*REMOTE_FTP_REPLACE_MODE=backup/);
+  assert.deepEqual([...files], [['target', 'old'], ['stage', 'new']]);
+});
+
+test('direct FTP replacement reports an uncertain result when its reply is lost', async () => {
+  const files = new Map([['target', 'old'], ['stage', 'new']]);
+  const transport = new FtpTransport({}, {
+    async rename(from, to) {
+      files.set(to, files.get(from));
+      files.delete(from);
+      throw new Error('reply lost');
+    }
+  });
+  await assert.rejects(transport.rename('stage', 'target', true), /Direct FTP replacement could not be confirmed; inspect target before retrying\.$/);
+  assert.deepEqual([...files], [['target', 'new']]);
 });
 
 test('FTPS requires a trusted certificate and sends the DNS hostname as SNI', async () => {

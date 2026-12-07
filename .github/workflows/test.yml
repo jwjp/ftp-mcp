@@ -49,3 +49,32 @@ jobs:
       - name: Verify the npm package
         uses: ./.github/actions/package-smoke
         timeout-minutes: 5
+  # Real servers show what the Python fixtures of the integration suite only
+  # model: the mode a new file gets, a server's reply to a rename over an
+  # existing file, and how it lists symlinks and unusual names.
+  real-servers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - server: vsftpd
+            package: vsftpd
+          - server: proftpd
+            package: proftpd-core
+          # Pure-FTPd exits at startup unless it can keep these capabilities.
+          - server: pure-ftpd
+            package: pure-ftpd
+            options: --cap-add=SYS_NICE --cap-add=DAC_READ_SEARCH
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Build the ${{ matrix.server }} image
+        run: docker build --build-arg FTPD=${{ matrix.package }} -t real-server integration/real
+      - name: Verify the workspace against ${{ matrix.server }} and OpenSSH
+        timeout-minutes: 5
+        run: docker run --rm ${{ matrix.options }} -v "$PWD:/repo:ro" real-server bash /repo/integration/real/start.sh

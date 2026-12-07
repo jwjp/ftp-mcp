@@ -100,7 +100,11 @@ test('SFTP transfers time out on inactivity, not on total duration', async t => 
       for (const chunk of pacedChunks()) target.write(chunk);
       target.end();
     },
-    async put(source, remote) { stored.set(remote, Buffer.concat(await source.toArray())); }
+    async put(source, remote, options) {
+      // ssh2 would otherwise chmod the new file to 0666, past the umask.
+      assert.deepEqual(options, { writeStreamOptions: { mode: 0o644 } });
+      stored.set(remote, Buffer.concat(await source.toArray()));
+    }
   });
   await transport.cd('/project');
   // Each transfer advances 150 ms with progress every 25 ms.
