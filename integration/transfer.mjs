@@ -135,6 +135,14 @@ await withClient({ REMOTE_ALLOW_DELETE: 'true', ...(ca ? { NODE_EXTRA_CA_CERTS: 
   assert.deepEqual(freshUpload.createdDirectories, ['new', 'new/deep']);
   assert.deepEqual((await invoke('remote_list', { path: 'new/deep' })).entries.map(entry => entry.name), ['fresh.txt']);
 
+  // The uploaded tree now matches, and a local-only file two levels down shows up.
+  assert.deepEqual((await invoke('remote_compare', { path: 'new', recursive: true })).entries, []);
+  await fs.writeFile(path.join(localRoot, 'new', 'deep', 'draft.txt'), 'not uploaded');
+  const tree = await invoke('remote_compare', { path: 'new', recursive: true });
+  assert.deepEqual(tree.entries, [{ name: 'deep/draft.txt', type: 'file', status: 'localOnly', localBytes: 12, remoteBytes: null }]);
+  assert.equal(tree.truncated, false);
+  await fs.rm(path.join(localRoot, 'new', 'deep', 'draft.txt'));
+
   // Delete one remote file after previewing exactly that version.
   const deletion = await invoke('remote_preview_delete', { path: 'obsolete.txt' });
   assert.equal(deletion.sha256, hash(Buffer.from('remove me')));

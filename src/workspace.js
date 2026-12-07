@@ -12,6 +12,9 @@ const LOCAL_HASH_CHUNK_BYTES = 1024 * 1024;
 export const LIST_LIMIT = 200;
 // Same-size file pairs hashed per remote_compare page when hash is true.
 export const COMPARE_HASH_LIMIT = 20;
+// Directories one recursive remote_compare lists on each side, the start
+// included. Each costs a LIST, so the limit bounds how long one call can take.
+export const COMPARE_TREE_DIRECTORIES = 50;
 
 // Closing a connection cannot undo a completed transfer. Do not turn a
 // successful upload into a failure that prompts an unsafe retry.
@@ -208,53 +211,94 @@ export class FtpWorkspace {
     return entries;
   }
 
-  // Compare one local directory with its remote counterpart, one level deep.
-  // It reads listings, and with hash also the contents of same-size files.
-  async compare(relative = '', cursor = '', hash = false) {
+  // The entries of one remote directory that the tools may see, by name.
+  async #remoteEntries(client, relative) {
+    const remote = new Map();
+    for (const item of await client.list(relative || '.')) {
+      if (item.name.includes('/') || item.type === FileType.SymbolicLink || safeExcluded(relative, item.name, this.config.extra)) continue;
+      // A directory's listed size (often 4096) says nothing about its contents.
+      const directory = item.type === FileType.Directory;
+      remote.set(item.name, { type: directory ? 'directory' : 'file', size: !directory && Number.isFinite(item.size) ? item.size : null });
+    }
+    return remote;
+  }
+
+  // How one name differs between a local and a remote directory, judged by
+  // type and size alone. Either side may lack the name.
+  #status(name, mine, theirs) {
+    const entry = { name, type: (mine ?? theirs).type, status: null, localBytes: mine?.size ?? null, remoteBytes: theirs?.size ?? null };
+    if (!theirs) entry.status = 'localOnly';
+    else if (!mine) entry.status = 'remoteOnly';
+    else if (mine.type !== theirs.type) { entry.type = 'mixed'; entry.status = 'typeDiffers'; }
+    else if (mine.type === 'directory') entry.status = 'both';
+    else if (theirs.size === null || mine.size !== theirs.size) entry.status = theirs.size === null ? 'sizeUnknown' : 'sizeDiffers';
+    else entry.status = 'sameSize';
+    return entry;
+  }
+
+  // Compare one local directory with its remote counterpart. It reads
+  // listings, and with hash also the contents of same-size files. One level
+  // deep it reports every entry, in pages. With recursive it also descends
+  // into directories that exist on both sides and reports only what differs.
+  async compare(relative = '', cursor = '', hash = false, recursive = false) {
     relative = safePath(relative, this.config.extra, { allowRoot: true });
+    if (recursive && cursor) throw new UserError('A recursive comparison has no pages; leave cursor out.');
     const local = await this.#localEntries(relative);
     return this.withClient(async client => {
-      let remote = null;
       const found = relative ? await this.entry(client, relative) : { type: FileType.Directory };
       if (found && found.type !== FileType.Directory) throw new UserError('Remote path is not a directory.');
-      if (found) {
-        remote = new Map();
-        for (const item of await client.list(relative || '.')) {
-          if (item.name.includes('/') || item.type === FileType.SymbolicLink || safeExcluded(relative, item.name, this.config.extra)) continue;
-          // A directory's listed size (often 4096) says nothing about its contents.
-          const directory = item.type === FileType.Directory;
-          remote.set(item.name, { type: directory ? 'directory' : 'file', size: !directory && Number.isFinite(item.size) ? item.size : null });
-        }
-      }
-      const names = [...new Set([...(local?.keys() ?? []), ...(remote?.keys() ?? [])])]
-        .filter(name => name > cursor)
-        .sort((a, b) => a < b ? -1 : Number(a > b));
-      const page = names.slice(0, LIST_LIMIT);
-      const truncated = names.length > LIST_LIMIT;
+      const remote = found ? await this.#remoteEntries(client, relative) : null;
+      const sorted = (mine, theirs) => [...new Set([...(mine?.keys() ?? []), ...(theirs?.keys() ?? [])])].sort((a, b) => a < b ? -1 : Number(a > b));
       let hashed = 0;
       let hashLimited = false;
-      const entries = [];
-      for (const name of page) {
-        const mine = local?.get(name);
-        const theirs = remote?.get(name);
-        const entry = { name, type: (mine ?? theirs).type, status: null, localBytes: mine?.size ?? null, remoteBytes: theirs?.size ?? null };
-        if (!theirs) entry.status = 'localOnly';
-        else if (!mine) entry.status = 'remoteOnly';
-        else if (mine.type !== theirs.type) { entry.type = 'mixed'; entry.status = 'typeDiffers'; }
-        else if (mine.type === 'directory') entry.status = 'both';
-        else if (theirs.size === null || mine.size !== theirs.size) entry.status = theirs.size === null ? 'sizeUnknown' : 'sizeDiffers';
-        else entry.status = 'sameSize';
-        if (hash && entry.status === 'sameSize' && mine.size <= this.config.maxBytes) {
-          if (hashed < COMPARE_HASH_LIMIT) {
-            hashed++;
-            const child = relative ? `${relative}/${name}` : name;
-            const [localFile, remoteFile] = [await this.localFile(child), await this.readRemote(client, child)];
-            entry.status = localFile.sha256 === remoteFile?.sha256 ? 'same' : 'differs';
-          } else {
-            hashLimited = true;
-          }
+      // Read both copies of a same-size file, while the hash budget lasts.
+      const settle = async (entry, child) => {
+        if (!hash || entry.status !== 'sameSize' || entry.localBytes > this.config.maxBytes) return;
+        if (hashed >= COMPARE_HASH_LIMIT) {
+          hashLimited = true;
+          return;
         }
-        entries.push(entry);
+        hashed++;
+        const [localFile, remoteFile] = [await this.localFile(child), await this.readRemote(client, child)];
+        entry.status = localFile.sha256 === remoteFile?.sha256 ? 'same' : 'differs';
+      };
+      const entries = [];
+      let truncated = false;
+      let nextCursor = null;
+      if (recursive) {
+        let directories = 1;
+        // Depth first in name order, so the result reads like a sorted tree.
+        const walk = async (prefix, mine, theirs) => {
+          for (const name of sorted(mine, theirs)) {
+            const shown = prefix ? `${prefix}/${name}` : name;
+            const child = relative ? `${relative}/${shown}` : shown;
+            const entry = this.#status(name, mine?.get(name), theirs?.get(name));
+            if (entry.status === 'both') {
+              if (directories >= COMPARE_TREE_DIRECTORIES) truncated = true;
+              else {
+                directories++;
+                await walk(shown, await this.#localEntries(child), await this.#remoteEntries(client, child));
+              }
+            } else {
+              await settle(entry, child);
+              if (entry.status === 'sameSize' || entry.status === 'same') continue;
+              if (entries.length >= LIST_LIMIT) truncated = true;
+              else entries.push({ ...entry, name: shown });
+            }
+            if (truncated) return;
+          }
+        };
+        await walk('', local, remote);
+      } else {
+        const names = sorted(local, remote).filter(name => name > cursor);
+        const page = names.slice(0, LIST_LIMIT);
+        truncated = names.length > LIST_LIMIT;
+        nextCursor = truncated ? page.at(-1) : null;
+        for (const name of page) {
+          const entry = this.#status(name, local?.get(name), remote?.get(name));
+          await settle(entry, relative ? `${relative}/${name}` : name);
+          entries.push(entry);
+        }
       }
       return {
         path: relative,
@@ -262,7 +306,7 @@ export class FtpWorkspace {
         remoteExists: remote !== null,
         entries,
         truncated,
-        nextCursor: truncated ? page.at(-1) : null,
+        nextCursor,
         ...(hash ? { hashLimited } : {})
       };
     });

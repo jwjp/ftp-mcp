@@ -5,7 +5,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import * as z from 'zod/v4';
 import { loadConfig } from './config.js';
 import { UserError } from './paths.js';
-import { COMPARE_HASH_LIMIT, FtpWorkspace, LIST_LIMIT } from './workspace.js';
+import { COMPARE_HASH_LIMIT, COMPARE_TREE_DIRECTORIES, FtpWorkspace, LIST_LIMIT } from './workspace.js';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const relativeInput = z.string().max(4096);
@@ -119,11 +119,11 @@ export function createServer(workspace) {
     annotations: { readOnlyHint: true }
   }, tool('remote_list', workspace, ({ path, cursor }) => workspace.list(path, cursor)));
   server.registerTool('remote_compare', {
-    description: `Compare one local directory with its remote counterpart, one level deep, sorted by name, up to ${LIST_LIMIT} entries per page. Status is localOnly, remoteOnly, typeDiffers, both (directories), sizeDiffers, sizeUnknown, or sameSize. With hash true, up to ${COMPARE_HASH_LIMIT} same-size files per page are read and marked same or differs; hashLimited says some were not. Changes nothing.`,
-    inputSchema: z.object({ path: relativeInput.default(''), cursor: relativeInput.optional(), hash: z.boolean().default(false) }),
+    description: `Compare one local directory with its remote counterpart, one level deep, sorted by name, up to ${LIST_LIMIT} entries per page. Status is localOnly, remoteOnly, typeDiffers, both (directories), sizeDiffers, sizeUnknown, or sameSize. With hash true, up to ${COMPARE_HASH_LIMIT} same-size files per page are read and marked same or differs; hashLimited says some were not. With recursive true it also descends into directories that exist on both sides and returns only the entries that differ, named by their path below the start: up to ${LIST_LIMIT} entries from up to ${COMPARE_TREE_DIRECTORIES} directories, without pages. There, files of the same size are taken as unchanged unless hash is true, and truncated means a limit was reached, so compare a subdirectory. Changes nothing.`,
+    inputSchema: z.object({ path: relativeInput.default(''), cursor: relativeInput.optional(), hash: z.boolean().default(false), recursive: z.boolean().default(false) }),
     outputSchema: compareOutput,
     annotations: { readOnlyHint: true }
-  }, tool('remote_compare', workspace, ({ path, cursor, hash }) => workspace.compare(path, cursor, hash)));
+  }, tool('remote_compare', workspace, ({ path, cursor, hash, recursive }) => workspace.compare(path, cursor, hash, recursive)));
   server.registerTool('remote_download', {
     description: 'Download one remote file into the configured local root. Existing differing files require their current SHA-256 as expectedLocalSha256.',
     inputSchema: z.object({ path: relativeInput, expectedLocalSha256: sha256.optional() }),

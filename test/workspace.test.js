@@ -9,7 +9,7 @@ import { FileType } from 'basic-ftp';
 import { loadConfig } from '../src/config.js';
 import { localPath, safePath, UserError } from '../src/paths.js';
 import { FtpTransport } from '../src/transports.js';
-import { FtpWorkspace } from '../src/workspace.js';
+import { COMPARE_HASH_LIMIT, COMPARE_TREE_DIRECTORIES, FtpWorkspace, LIST_LIMIT } from '../src/workspace.js';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
 
@@ -695,6 +695,86 @@ test('compare reports how a local directory differs from its remote counterpart'
   await assert.rejects(workspace.compare('src/thing'), /Remote path is not a directory/);
   await assert.rejects(workspace.compare('src/same.php'), /Local path is not a directory/);
   await assert.rejects(workspace.compare('src/node_modules'), /excluded/);
+});
+
+test('a recursive compare reports only what differs, through directories on both sides', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const local = {
+    'index.php': 'same', 'src/a.php': 'abc', 'src/edited.php': 'xyz', 'src/lib/deep/new.php': 'new', 'src/lib/deep/longer.php': 'longer',
+    'src/lib/keep.php': 'k', 'localdir/inside.php': 'i', 'src/node_modules/x.js': 'x', 'src/.env': 'SECRET=1'
+  };
+  for (const [name, content] of Object.entries(local)) {
+    await fs.mkdir(path.dirname(path.join(root, name)), { recursive: true });
+    await fs.writeFile(path.join(root, name), content);
+  }
+  const files = new Map(Object.entries({
+    'index.php': 'same', 'src/a.php': 'abc', 'src/edited.php': 'xyQ', 'src/lib/deep/longer.php': 'short', 'src/lib/deep/gone.php': 'g',
+    'src/lib/keep.php': 'k', 'remotedir/inside.php': 'i', 'src/vendor/x.php': 'x'
+  }).map(([name, content]) => [name, Buffer.from(content)]));
+  const fake = fakeClient(files);
+  const listed = [];
+  const list = fake.list;
+  fake.list = async dir => { listed.push(dir); return list(dir); };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  const tree = await workspace.compare('', '', false, true);
+  // Same-size files are taken as unchanged, and a directory on one side only
+  // is reported itself, without its contents.
+  assert.deepEqual(tree, {
+    path: '', localExists: true, remoteExists: true, truncated: false, nextCursor: null,
+    entries: [
+      { name: 'localdir', type: 'directory', status: 'localOnly', localBytes: null, remoteBytes: null },
+      { name: 'remotedir', type: 'directory', status: 'remoteOnly', localBytes: null, remoteBytes: null },
+      { name: 'src/lib/deep/gone.php', type: 'file', status: 'remoteOnly', localBytes: null, remoteBytes: 1 },
+      { name: 'src/lib/deep/longer.php', type: 'file', status: 'sizeDiffers', localBytes: 6, remoteBytes: 5 },
+      { name: 'src/lib/deep/new.php', type: 'file', status: 'localOnly', localBytes: 3, remoteBytes: null }
+    ]
+  });
+  // One listing per directory on both sides; excluded ones are not entered.
+  assert.deepEqual(listed, ['.', 'src', 'src/lib', 'src/lib/deep']);
+  // With hash, a same-size edit shows up, and names are relative to the start.
+  const hashed = await workspace.compare('src', '', true, true);
+  assert.equal(hashed.hashLimited, false);
+  assert.deepEqual(hashed.entries.map(entry => [entry.name, entry.status]), [
+    ['edited.php', 'differs'], ['lib/deep/gone.php', 'remoteOnly'], ['lib/deep/longer.php', 'sizeDiffers'], ['lib/deep/new.php', 'localOnly']
+  ]);
+  await assert.rejects(workspace.compare('src', 'a.php', false, true), /has no pages/);
+});
+
+test('a recursive compare stops at its limits and says so', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // More directories on both sides than one call lists.
+  const files = new Map();
+  for (let i = 0; i < COMPARE_TREE_DIRECTORIES + 5; i++) {
+    const name = `d${String(i).padStart(2, '0')}`;
+    await fs.mkdir(path.join(root, name));
+    files.set(`${name}/remote.php`, Buffer.from('r'));
+  }
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files));
+  const wide = await workspace.compare('', '', false, true);
+  assert.equal(wide.truncated, true);
+  assert.equal(wide.nextCursor, null);
+  // The start directory counts as one of the directories listed.
+  assert.equal(wide.entries.length, COMPARE_TREE_DIRECTORIES - 1);
+  assert.equal(wide.entries.at(-1).name, `d${COMPARE_TREE_DIRECTORIES - 2}/remote.php`);
+  // More differences than one result holds.
+  const many = new Map(Array.from({ length: LIST_LIMIT + 1 }, (_, i) => [`only/f${i}.php`, Buffer.from('r')]));
+  await fs.mkdir(path.join(root, 'only'));
+  const long = await new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(many)).compare('only', '', false, true);
+  assert.equal(long.truncated, true);
+  assert.equal(long.entries.length, LIST_LIMIT);
+  // More same-size files than the hash budget.
+  const same = new Map();
+  await fs.mkdir(path.join(root, 'same'));
+  for (let i = 0; i < COMPARE_HASH_LIMIT + 2; i++) {
+    await fs.writeFile(path.join(root, 'same', `f${i}.php`), 'x');
+    same.set(`same/f${i}.php`, Buffer.from('y'));
+  }
+  const limited = await new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(same)).compare('same', '', true, true);
+  assert.equal(limited.hashLimited, true);
+  assert.equal(limited.entries.length, COMPARE_HASH_LIMIT);
+  assert.ok(limited.entries.every(entry => entry.status === 'differs'));
 });
 
 test('compare hashes at most COMPARE_HASH_LIMIT same-size pairs per page', async t => {
