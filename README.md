@@ -1,6 +1,6 @@
 # FTP Workspace MCP
 
-A local stdio MCP server for AI coding work on projects reachable through **FTP or SFTP**. Explicit and implicit FTPS are also supported. It works with any project language or framework and exposes five file-level tools: `remote_list`, `remote_compare`, `remote_download`, `remote_preview_upload`, and `remote_upload`. Two more, `remote_preview_delete` and `remote_delete`, appear only when `REMOTE_ALLOW_DELETE=true`.
+A local stdio MCP server for AI coding work on projects reachable through **FTP or SFTP**. Explicit and implicit FTPS are also supported. It works with any project language or framework and exposes seven file-level tools: `remote_list`, `remote_compare`, `remote_download`, `remote_preview_upload`, `remote_upload`, and the pair `remote_preview_upload_batch` and `remote_upload_batch` for several files at once. Two more, `remote_preview_delete` and `remote_delete`, appear only when `REMOTE_ALLOW_DELETE=true`.
 
 The server has no recursive sync, directory deletion, or shell execution tool. Deleting single files is off by default. In version 0.2, the tool names changed from `ftp_*` to `remote_*` to reflect SFTP support.
 
@@ -129,6 +129,8 @@ Replace the script path and set the required variables locally before starting C
 3. Edit and test locally.
 4. `remote_preview_upload({"path":"src/example.php"})`. Review the path and both hashes. It returns an `uploadToken` when content differs. `createDirectories` lists remote parent directories that do not exist yet; the upload creates them.
 5. `remote_upload({"path":"src/example.php","uploadToken":"..."})` within ten minutes. A changed local or remote file invalidates the preview, and so does a listed directory that someone else created in the meantime. The result lists any `createdDirectories`.
+
+For several files, `remote_preview_upload_batch({"paths":["src/a.php","src/b.php"]})` previews up to 20 named files and returns one `uploadToken` for those that differ, and `remote_upload_batch({"uploadToken":"..."})` uploads them one after another. Each file is checked and verified exactly as a single upload is. The batch stops at the first file that fails: the error names the files uploaded before it, the reason, and the files not attempted. The files already uploaded stay uploaded, so a batch is not all-or-nothing. Files are always named one by one; there is no directory sync.
 
 Each tool declares an output schema and returns its result as `structuredContent`, with the same JSON in a text block for clients that read only text. A listed `size` is `null` when the server's listing gives none.
 

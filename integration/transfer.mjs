@@ -148,10 +148,24 @@ await withClient({ REMOTE_ALLOW_DELETE: 'true', ...(ca ? { NODE_EXTRA_CA_CERTS: 
   assert.deepEqual(freshUpload.createdDirectories, ['new', 'new/deep']);
   assert.deepEqual((await invoke('remote_list', { path: 'new/deep' })).entries.map(entry => entry.name), ['fresh.txt']);
 
+  // Several files with one preview and one upload. Two share a directory
+  // that does not exist yet, and one is already up to date.
+  await fs.mkdir(path.join(localRoot, 'batch'));
+  await fs.writeFile(path.join(localRoot, 'batch', 'one.txt'), 'one');
+  await fs.writeFile(path.join(localRoot, 'batch', 'two.txt'), 'two');
+  const batchPreview = await invoke('remote_preview_upload_batch', { paths: ['batch/one.txt', 'batch/two.txt', name] });
+  assert.deepEqual(batchPreview.files.map(file => [file.path, file.changed, file.createDirectories]), [['batch/one.txt', true, ['batch']], ['batch/two.txt', true, ['batch']], [name, false, []]]);
+  const batchUpload = await invoke('remote_upload_batch', { uploadToken: batchPreview.uploadToken });
+  assert.deepEqual(batchUpload.files.map(file => [file.path, file.status, file.createdDirectories, file.warning]), [['batch/one.txt', 'uploaded', ['batch'], undefined], ['batch/two.txt', 'uploaded', undefined, undefined]]);
+  assert.deepEqual((await invoke('remote_list', { path: 'batch' })).entries.map(entry => entry.name), ['one.txt', 'two.txt']);
+  const reused = await call('remote_upload_batch', { uploadToken: batchPreview.uploadToken });
+  assert.equal(reused.isError, true);
+  assert.match(reused.content[0].text, /^Run remote_preview_upload_batch again/);
+
   // Delete one remote file after previewing exactly that version.
   const deletion = await invoke('remote_preview_delete', { path: 'obsolete.txt' });
   assert.equal(deletion.sha256, hash(Buffer.from('remove me')));
   const deleted = await invoke('remote_delete', { path: 'obsolete.txt', deleteToken: deletion.deleteToken });
   assert.equal(deleted.status, 'deleted');
-  assert.deepEqual((await invoke('remote_list', {})).entries.map(entry => entry.name).sort(), ['inventory', 'new', name]);
+  assert.deepEqual((await invoke('remote_list', {})).entries.map(entry => entry.name).sort(), ['batch', 'inventory', 'new', name]);
 });

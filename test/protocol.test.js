@@ -34,13 +34,17 @@ for (const mode of ['legacy', 'auto']) {
     try {
       await client.connect(transport);
       const tools = await client.listTools();
-      assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_compare', 'remote_download', 'remote_list', 'remote_preview_upload', 'remote_upload']);
+      assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_compare', 'remote_download', 'remote_list', 'remote_preview_upload', 'remote_preview_upload_batch', 'remote_upload', 'remote_upload_batch']);
       const list = tools.tools.find(tool => tool.name === 'remote_list');
       assert.deepEqual(Object.keys(list.inputSchema.properties).sort(), ['cursor', 'path']);
       assert.ok(!list.inputSchema.required?.includes('cursor'), 'cursor must be optional');
       for (const tool of tools.tools) assert.equal(tool.outputSchema?.type, 'object', `${tool.name} declares its output`);
       const upload = tools.tools.find(tool => tool.name === 'remote_upload');
       assert.deepEqual(upload.outputSchema.required.sort(), ['bytes', 'path', 'sha256', 'status']);
+      const batch = tools.tools.find(tool => tool.name === 'remote_upload_batch');
+      assert.deepEqual(batch.outputSchema.required.sort(), ['files', 'status']);
+      assert.deepEqual(batch.outputSchema.properties.files.items.required.sort(), ['bytes', 'path', 'sha256', 'status']);
+      assert.equal(batch.annotations.destructiveHint, true);
       const blocked = await client.callTool({ name: 'remote_download', arguments: { path: '../secret' } });
       assert.equal(blocked.isError, true);
       assert.match(blocked.content[0].text, /relative POSIX|parent/i);
@@ -83,7 +87,7 @@ test('delete tools are registered only when REMOTE_ALLOW_DELETE is true', async 
   try {
     await client.connect(transport);
     const tools = await client.listTools();
-    assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_compare', 'remote_delete', 'remote_download', 'remote_list', 'remote_preview_delete', 'remote_preview_upload', 'remote_upload']);
+    assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_compare', 'remote_delete', 'remote_download', 'remote_list', 'remote_preview_delete', 'remote_preview_upload', 'remote_preview_upload_batch', 'remote_upload', 'remote_upload_batch']);
     const remove = tools.tools.find(tool => tool.name === 'remote_delete');
     assert.equal(remove.annotations.destructiveHint, true);
     assert.match(client.getInstructions(), /remote_preview_delete/);

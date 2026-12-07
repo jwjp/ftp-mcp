@@ -4,7 +4,7 @@ import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { FileType } from 'basic-ftp';
 import { DEFAULT_IDLE_TIMEOUT_MS } from './config.js';
-import { isRemoteTransferFile, localPath, safePath, UserError } from './paths.js';
+import { failureMessage, isRemoteTransferFile, localPath, safePath, UserError } from './paths.js';
 import { createTransport } from './transports.js';
 
 const CHUNK_BYTES = 64 * 1024;
@@ -12,6 +12,9 @@ const LOCAL_HASH_CHUNK_BYTES = 1024 * 1024;
 export const LIST_LIMIT = 200;
 // Same-size file pairs hashed per remote_compare page when hash is true.
 export const COMPARE_HASH_LIMIT = 20;
+// Files one remote_preview_upload_batch may name. Each is read in full on
+// both sides, so the limit bounds how long one call can take.
+export const UPLOAD_BATCH_LIMIT = 20;
 
 // Closing a connection cannot undo a completed transfer. Do not turn a
 // successful upload into a failure that prompts an unsafe retry.
@@ -402,25 +405,110 @@ export class FtpWorkspace {
     const local = await this.localFile(relative);
     if (local.sha256 === null) throw new UserError('Local file does not exist.');
     return this.withClient(async client => {
-      // A file in a new remote directory has no remote version yet. The
-      // directories are created only by the approved upload.
-      const createDirectories = await this.#missingDirectories(client, relative);
-      const remote = createDirectories.length ? null : await this.readRemote(client, relative);
-      const localSha256 = local.sha256;
-      const remoteSha256 = remote?.sha256 ?? null;
-      const changed = localSha256 !== remoteSha256;
-      const token = changed ? randomUUID() : null;
-      if (token) {
-        if (this.previews.size >= 100) this.previews.delete(this.previews.keys().next().value);
-        this.previews.set(token, { relative, localSha256, remoteSha256, remoteBytes: remote?.bytes ?? null, createDirectories, expires: Date.now() + 10 * 60_000 });
+      const { changed, record, shown } = await this.#preview(client, relative, local);
+      return { ...shown, uploadToken: changed ? this.#issue(record) : null };
+    });
+  }
+
+  // What an upload of one file would do, as stored for the upload (record)
+  // and as returned to the caller (shown).
+  async #preview(client, relative, local) {
+    // A file in a new remote directory has no remote version yet. The
+    // directories are created only by the approved upload.
+    const createDirectories = await this.#missingDirectories(client, relative);
+    const remote = createDirectories.length ? null : await this.readRemote(client, relative);
+    const localSha256 = local.sha256;
+    const remoteSha256 = remote?.sha256 ?? null;
+    const remoteBytes = remote?.bytes ?? null;
+    const changed = localSha256 !== remoteSha256;
+    return {
+      changed,
+      record: { relative, localSha256, remoteSha256, remoteBytes, createDirectories },
+      shown: { path: relative, changed, localSha256, remoteSha256, localBytes: local.bytes, remoteBytes, createDirectories }
+    };
+  }
+
+  #issue(record) {
+    const token = randomUUID();
+    if (this.previews.size >= 100) this.previews.delete(this.previews.keys().next().value);
+    this.previews.set(token, { ...record, expires: Date.now() + 10 * 60_000 });
+    return token;
+  }
+
+  // Preview several named files and issue one token for those that differ.
+  async previewUploadBatch(paths) {
+    if (!Array.isArray(paths) || paths.length < 1 || paths.length > UPLOAD_BATCH_LIMIT) {
+      throw new UserError(`Name between 1 and ${UPLOAD_BATCH_LIMIT} files.`);
+    }
+    const relatives = paths.map(item => safePath(item, this.config.extra));
+    if (new Set(relatives).size !== relatives.length) throw new UserError('Name each file once.');
+    // An error in one file would otherwise not say which file it is about.
+    const named = async (relative, action) => {
+      try { return await action(); }
+      catch (error) {
+        if (error instanceof UserError) throw new UserError(`${relative}: ${error.message}`, { cause: error });
+        throw error;
       }
-      return { path: relative, changed, localSha256, remoteSha256, localBytes: local.bytes, remoteBytes: remote?.bytes ?? null, createDirectories, uploadToken: token };
+    };
+    const locals = [];
+    for (const relative of relatives) {
+      const local = await named(relative, () => this.localFile(relative));
+      if (local.sha256 === null) throw new UserError(`${relative}: Local file does not exist.`);
+      locals.push(local);
+    }
+    return this.withClient(async client => {
+      const previews = [];
+      for (const [index, relative] of relatives.entries()) {
+        previews.push(await named(relative, () => this.#preview(client, relative, locals[index])));
+      }
+      const changed = previews.filter(preview => preview.changed);
+      return {
+        changed: changed.length > 0,
+        uploadToken: changed.length ? this.#issue({ files: changed.map(preview => preview.record) }) : null,
+        files: previews.map(preview => preview.shown)
+      };
     });
   }
 
   async upload(relative, token) {
     relative = safePath(relative, this.config.extra);
-    return this.#withWrite(() => this.#commitUpload(relative, token));
+    return this.#withWrite(() => {
+      const preview = this.previews.get(token);
+      if (preview?.files) throw new UserError('This token is for several files; pass it to remote_upload_batch.');
+      if (!preview || preview.relative !== relative || preview.expires < Date.now()) throw new UserError('Run remote_preview_upload again; its token is missing or expired.');
+      this.previews.delete(token);
+      return this.#commitUpload(relative, preview);
+    });
+  }
+
+  // Upload the files of one batch preview in order. A file that fails stops
+  // the batch, since later files may depend on it; the files before it are
+  // complete uploads and stay.
+  async uploadBatch(token) {
+    return this.#withWrite(async () => {
+      const batch = this.previews.get(token);
+      if (batch && !batch.files) throw new UserError('This token is for one file; pass it to remote_upload with its path.');
+      if (!batch || batch.expires < Date.now()) throw new UserError('Run remote_preview_upload_batch again; its token is missing or expired.');
+      this.previews.delete(token);
+      const uploaded = [];
+      // Two files of a batch can share a directory that does not exist yet.
+      // The first creates it, so the second no longer expects to.
+      const created = new Set();
+      for (const [index, file] of batch.files.entries()) {
+        try {
+          const result = await this.#commitUpload(file.relative, { ...file, createDirectories: file.createDirectories.filter(directory => !created.has(directory)) });
+          for (const directory of result.createdDirectories ?? []) created.add(directory);
+          uploaded.push(result);
+        } catch (error) {
+          const reason = error instanceof UserError ? error.message : failureMessage(error);
+          const before = uploaded.length ? `Uploaded ${uploaded.map(item => item.path).join(', ')}. ` : '';
+          const rest = batch.files.slice(index + 1).map(item => item.relative);
+          const after = rest.length ? ` Not attempted: ${rest.join(', ')}.` : '';
+          throw new UserError(`${before}${file.relative} failed: ${reason}${after} Preview the files that were not uploaded again.`, { cause: error });
+        }
+      }
+      return { status: 'uploaded', files: uploaded };
+    });
   }
 
   // Deletion is off unless REMOTE_ALLOW_DELETE is set. The preview hashes the
@@ -460,10 +548,7 @@ export class FtpWorkspace {
     });
   }
 
-  async #commitUpload(relative, token) {
-    const preview = this.previews.get(token);
-    if (!preview || preview.relative !== relative || preview.expires < Date.now()) throw new UserError('Run remote_preview_upload again; its token is missing or expired.');
-    this.previews.delete(token);
+  async #commitUpload(relative, preview) {
     const local = await this.localFile(relative);
     if (local.sha256 !== preview.localSha256) throw new UserError('Local file changed since the preview.');
     return this.withClient(async client => {

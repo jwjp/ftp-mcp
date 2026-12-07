@@ -265,11 +265,12 @@ def run(protocol, cli="", overwrite=True):
             assert target.read_bytes() == original[:65536] + bytes(range(255, -1, -1)) * 768
             if private:
                 assert target.stat().st_mode & 0o777 == 0o600, oct(target.stat().st_mode)
-            assert sorted(item.name for item in remote.iterdir()) == ["inventory", "new", "target.txt"]
+            assert sorted(item.name for item in remote.iterdir()) == ["batch", "inventory", "new", "target.txt"]
+            assert sorted((item.name, item.read_bytes()) for item in (remote / "batch").iterdir()) == [("one.txt", b"one"), ("two.txt", b"two")]
             assert [item.name for item in (remote / "new").iterdir()] == ["deep"]
             assert (remote / "new" / "deep" / "fresh.txt").read_bytes() == b"in a new directory"
     server = "" if protocol == "sftp" else " (rename over a file allowed)" if overwrite else " (rename over a file refused)"
-    print(f"{protocol}{server}: verified transfer, clean replacement, new directories, and deletion", flush=True)
+    print(f"{protocol}{server}: verified transfer, clean replacement, new directories, a batch, and deletion", flush=True)
 
 
 def main():
