@@ -15,7 +15,7 @@ import { FtpWorkspace } from '../src/workspace.js';
 const hostKey = Buffer.from('test SSH host key');
 const fingerprint = createHash('sha256').update(hostKey).digest('base64').replace(/=+$/u, '');
 
-test('SFTP configuration selects port 22 and requires a pinned host key', async t => {
+test('SFTP configuration selects port 22 and validates a pinned host key', async t => {
   const local = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-sftp-'));
   t.after(() => fs.rm(local, { recursive: true, force: true }));
   const env = {
@@ -32,7 +32,9 @@ test('SFTP configuration selects port 22 and requires a pinned host key', async 
   for (const timeout of ['0', '-1', '1.5', '2147483648', 'invalid']) {
     assert.throws(() => loadConfig({ ...env, SFTP_TIMEOUT_MS: timeout }), /SFTP_TIMEOUT_MS/);
   }
-  assert.throws(() => loadConfig({ ...env, SFTP_HOST_KEY_SHA256: '' }), /host key/i);
+  assert.throws(() => loadConfig({ ...env, SFTP_HOST_KEY_SHA256: 'SHA256:short' }), /SFTP_HOST_KEY_SHA256 must be/);
+  // Unset or blank falls back to the user's known_hosts; see known-hosts.test.js.
+  assert.equal(loadConfig({ ...env, SFTP_HOST_KEY_SHA256: '' }, { home: local }).sftpHostKeySha256, null);
   assert.throws(() => loadConfig({ ...env, REMOTE_PASSWORD: '' }), /REMOTE_PASSWORD|PRIVATE_KEY/i);
   const keyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-key-'));
   t.after(() => fs.rm(keyDir, { recursive: true, force: true }));

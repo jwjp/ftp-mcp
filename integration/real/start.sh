@@ -64,6 +64,12 @@ for modes in 022:644 002:664 077:600; do
   server=$!
   wait_for 2222
   verify sftp 2222 overwrite "${modes#*:}"
+  if [ "$modes" = 022:644 ]; then
+    # Without a pinned fingerprint, the keys ssh records are the trusted ones.
+    ssh-keyscan -p 2222 127.0.0.1 > /tmp/known_hosts 2>/dev/null
+    ssh-keyscan -H -p 2222 127.0.0.1 > /tmp/known_hosts.hashed 2>/dev/null
+    node "$here/host-key.mjs" 2222 "$SFTP_HOST_KEY_SHA256" /tmp/known_hosts /tmp/known_hosts.hashed
+  fi
   kill "$server"
   wait "$server" || true
 done

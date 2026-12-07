@@ -43,7 +43,7 @@ Set the following variables in the environment that launches the MCP server. Kee
 | `REMOTE_ROOT` | Absolute remote project directory, for example `/site` |
 | `LOCAL_ROOT` | Existing absolute local project directory |
 | `REMOTE_PORT` | Optional; defaults to 21 for FTP/explicit FTPS, 22 for SFTP, 990 for implicit FTPS |
-| `SFTP_HOST_KEY_SHA256` | Required for SFTP; trusted SSH host key fingerprint in `SHA256:...` format |
+| `SFTP_HOST_KEY_SHA256` | Optional for SFTP; trusted SSH host key fingerprint in `SHA256:...` format. Without it, the keys recorded for the server in your `~/.ssh/known_hosts` are trusted |
 | `SFTP_PRIVATE_KEY_FILE` | Optional SFTP private key file path outside `LOCAL_ROOT`; use instead of a password |
 | `SFTP_PASSPHRASE` | Optional passphrase for an encrypted SFTP private key |
 | `SFTP_TIMEOUT_MS` | Optional SFTP timeout in milliseconds (default 30000) for connecting, for each remote request, and for a download or upload that makes no progress |
@@ -52,7 +52,7 @@ Set the following variables in the environment that launches the MCP server. Kee
 | `REMOTE_IDLE_TIMEOUT_MS` | Optional; how long an unused remote connection stays open for reuse, in milliseconds (default 30000; `0` connects for every tool call) |
 | `REMOTE_ALLOW_DELETE` | Optional; `true` adds the single-file delete tools (default `false`) |
 
-SFTP is SSH File Transfer Protocol, not FTP over TLS. For SFTP, get the SSH host key fingerprint from your hosting provider or another trusted channel before connecting. The server rejects a mismatched host key. FTP sends credentials in plaintext; use SFTP or FTPS if available. The server prints a warning to stderr when it starts with plain FTP. FTPS certificate verification remains enabled.
+SFTP is SSH File Transfer Protocol, not FTP over TLS. For SFTP, the server's host key must be one you already trust. If you have connected to the server with `ssh` before, its key is in your `~/.ssh/known_hosts` and nothing needs to be set. Otherwise get the SSH host key fingerprint from your hosting provider or another trusted channel and set `SFTP_HOST_KEY_SHA256`, which then is the only key trusted. With neither, the connection is refused and the error shows the fingerprint the server presented, to compare with the trusted one. The server rejects a mismatched host key. Host certificates (`@cert-authority`) and the system-wide `ssh_known_hosts` are not read. FTP sends credentials in plaintext; use SFTP or FTPS if available. The server prints a warning to stderr when it starts with plain FTP. FTPS certificate verification remains enabled.
 
 The former `FTP_*` variables still work for existing FTP/FTPS configurations. A missing `REMOTE_PROTOCOL` follows the old `FTP_SECURE` setting (`true` → `ftps`, `false` → `ftp`, `implicit` → `ftps-implicit`). If neither is set, the server uses `ftps` and prints a warning to stderr at startup. New configurations should use the `REMOTE_*` names and explicitly set the protocol.
 
