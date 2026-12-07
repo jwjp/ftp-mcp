@@ -16,6 +16,19 @@ const WINDOWS_DEVICE = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-
 
 export class UserError extends Error {}
 
+// Error codes such as 550 or ECONNREFUSED help the caller without exposing
+// server text, which may echo paths or account details.
+export function failureMessage(error) {
+  const code = typeof error?.code === 'number' || /^[A-Z][A-Z0-9_]{1,31}$/u.test(error?.code ?? '') ? ` (${error.code})` : '';
+  return `Remote operation failed${code}. Check connectivity and server settings.`;
+}
+
+// A remote file an upload stages or keeps as a backup. The tools never
+// transfer these, but a listing reports the ones an interrupted upload left.
+export function isRemoteTransferFile(name) {
+  return TRANSFER_TEMP.test(name) && !name.toLowerCase().startsWith('.mcp-download-');
+}
+
 export function relativePath(value, { allowRoot = false, platform = process.platform } = {}) {
   if (allowRoot && (value === '' || value === '.')) return '';
   if (typeof value !== 'string' || !value || value.startsWith('/') || value.includes('\\') || /[\x00-\x1f\x7f]/u.test(value)) {

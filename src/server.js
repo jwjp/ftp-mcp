@@ -4,8 +4,10 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import * as z from 'zod/v4';
 import { loadConfig } from './config.js';
-import { UserError } from './paths.js';
-import { COMPARE_HASH_LIMIT, COMPARE_TREE_DIRECTORIES, FtpWorkspace, LIST_LIMIT } from './workspace.js';
+import { failureMessage, UserError } from './paths.js';
+import { COMPARE_HASH_LIMIT, COMPARE_TREE_DIRECTORIES, FtpWorkspace, LIST_LIMIT, UPLOAD_BATCH_LIMIT } from './workspace.js';
+
+export { failureMessage };
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const relativeInput = z.string().max(4096);
@@ -26,7 +28,8 @@ const listOutput = z.object({
     modifiedAt: z.string().nullable()
   })),
   truncated: z.boolean(),
-  nextCursor: z.string().nullable()
+  nextCursor: z.string().nullable(),
+  leftovers: z.array(z.string()).optional()
 });
 const compareOutput = z.object({
   path: z.string(),
@@ -60,6 +63,12 @@ const previewOutput = z.object({
   createDirectories: z.array(z.string()),
   uploadToken: z.string().nullable()
 });
+// A batch has one token for all of its files; each file reads as it would alone.
+const batchPreviewOutput = z.object({
+  changed: z.boolean(),
+  uploadToken: z.string().nullable(),
+  files: z.array(previewOutput.omit({ uploadToken: true }))
+});
 const deletePreviewOutput = z.object({
   path: z.string(),
   sha256,
@@ -81,12 +90,10 @@ const uploadOutput = z.object({
   warning: z.string().optional()
 });
 
-// Error codes such as 550 or ECONNREFUSED help the caller without exposing
-// server text, which may echo paths or account details.
-export function failureMessage(error) {
-  const code = typeof error?.code === 'number' || /^[A-Z][A-Z0-9_]{1,31}$/u.test(error?.code ?? '') ? ` (${error.code})` : '';
-  return `Remote operation failed${code}. Check connectivity and server settings.`;
-}
+const batchUploadOutput = z.object({
+  status: z.literal('uploaded'),
+  files: z.array(uploadOutput)
+});
 
 export function redact(text, secrets) {
   return secrets.filter(Boolean).reduce((value, secret) => value.split(secret).join('[redacted]'), String(text));
@@ -96,10 +103,14 @@ function tool(name, workspace, fn) {
   return async args => {
     try { return result(await fn(args)); }
     catch (error) {
+      // stderr is the MCP client's log, not the conversation. A message for
+      // the user may wrap an unexpected error, whose text belongs there too.
+      const unexpected = error instanceof UserError ? error.cause : error;
+      if (unexpected !== undefined && !(unexpected instanceof UserError)) {
+        const { password, sftpPassphrase } = workspace.config ?? {};
+        console.error(`[ftp-workspace-mcp] ${name}: ${redact(unexpected?.message ?? unexpected, [password, sftpPassphrase])}`);
+      }
       if (error instanceof UserError) return { content: [{ type: 'text', text: error.message }], isError: true };
-      // stderr is the MCP client's log, not the conversation.
-      const { password, sftpPassphrase } = workspace.config ?? {};
-      console.error(`[ftp-workspace-mcp] ${name}: ${redact(error?.message ?? error, [password, sftpPassphrase])}`);
       return { content: [{ type: 'text', text: failureMessage(error) }], isError: true };
     }
   };
@@ -107,13 +118,13 @@ function tool(name, workspace, fn) {
 
 export function createServer(workspace) {
   const server = new McpServer({ name: 'ftp-workspace-mcp', version }, {
-    instructions: 'Use relative paths beneath the configured roots. List or download only needed files; remote_compare shows which files in a directory differ. Call remote_preview_upload before remote_upload. '
+    instructions: 'Use relative paths beneath the configured roots. List or download only needed files; remote_compare shows which files in a directory differ. Call remote_preview_upload before remote_upload, or the _batch pair of tools for several files at once. '
       + (workspace.config?.allowDelete
         ? 'Delete a remote file only when the user asked for it: call remote_preview_delete, show the user the path, then call remote_delete. There is no recursive sync or directory deletion.'
         : 'There are no delete or recursive sync tools.')
   });
   server.registerTool('remote_list', {
-    description: `List up to ${LIST_LIMIT} allowed entries in one remote directory, sorted by name. Use an empty path for the configured root. If truncated is true, pass nextCursor as cursor with the same path.`,
+    description: `List up to ${LIST_LIMIT} allowed entries in one remote directory, sorted by name. Use an empty path for the configured root. If truncated is true, pass nextCursor as cursor with the same path. leftovers, when present, names files an interrupted upload left in this directory, or that an upload running right now is using: .mcp-upload-* is a partial copy, and .mcp-backup-* is the previous version of a file whose replacement did not finish. These tools cannot read or remove them, so tell the user.`,
     inputSchema: z.object({ path: relativeInput.default(''), cursor: relativeInput.optional() }),
     outputSchema: listOutput,
     annotations: { readOnlyHint: true }
@@ -142,6 +153,18 @@ export function createServer(workspace) {
     outputSchema: uploadOutput,
     annotations: { readOnlyHint: false, destructiveHint: true }
   }, tool('remote_upload', workspace, ({ path, uploadToken }) => workspace.upload(path, uploadToken)));
+  server.registerTool('remote_preview_upload_batch', {
+    description: `Compare up to ${UPLOAD_BATCH_LIMIT} local files with their remote counterparts and issue one short-lived token for uploading those that differ. Each entry of files reads like a remote_preview_upload result. Lists files explicitly; there is no directory sync.`,
+    inputSchema: z.object({ paths: z.array(relativeInput).min(1).max(UPLOAD_BATCH_LIMIT) }),
+    outputSchema: batchPreviewOutput,
+    annotations: { readOnlyHint: true }
+  }, tool('remote_preview_upload_batch', workspace, ({ paths }) => workspace.previewUploadBatch(paths)));
+  server.registerTool('remote_upload_batch', {
+    description: 'Upload the changed files of one remote_preview_upload_batch, one after another, each checked and verified like remote_upload. Stops at the first file that fails: the error names the files uploaded before it, the reason, and the files not attempted. Uploaded files stay uploaded.',
+    inputSchema: z.object({ uploadToken: z.string().uuid() }),
+    outputSchema: batchUploadOutput,
+    annotations: { readOnlyHint: false, destructiveHint: true }
+  }, tool('remote_upload_batch', workspace, ({ uploadToken }) => workspace.uploadBatch(uploadToken)));
   // Registered only when REMOTE_ALLOW_DELETE=true, so a client never sees
   // the tools unless the user turned deletion on.
   if (workspace.config?.allowDelete) {
@@ -161,11 +184,36 @@ export function createServer(workspace) {
   return server;
 }
 
+// What `ftp-workspace-mcp --check` prints after it connected with the
+// configured settings and listed the remote root. It changes nothing.
+export async function checkConnection(workspace) {
+  const { protocol, host, port, remoteRoot, localRoot } = workspace.config;
+  const { entries, truncated } = await workspace.list('');
+  return [
+    `Connected to ${host}:${port} over ${protocol}.`,
+    `Remote root ${remoteRoot}: ${entries.length}${truncated ? ' or more' : ''} ${entries.length === 1 && !truncated ? 'entry' : 'entries'} visible to the tools.`,
+    `Local root ${localRoot}.`
+  ];
+}
+
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync.native(import.meta.filename) === realpathSync.native(process.argv[1])) {
   try {
     const config = loadConfig();
     for (const warning of config.warnings) console.error(`[ftp-workspace-mcp] Warning: ${warning}`);
     const workspace = new FtpWorkspace(config);
+    if (process.argv.includes('--check')) {
+      // A settings test to run in a terminal, without an MCP client.
+      try {
+        for (const line of await checkConnection(workspace)) console.log(line);
+      } catch (error) {
+        if (error instanceof UserError) throw error;
+        console.error(redact(error?.message ?? error, [config.password, config.sftpPassphrase]));
+        throw new UserError(failureMessage(error));
+      } finally {
+        await workspace.close();
+      }
+      process.exit(0);
+    }
     // The client closes stdin to end the session. Close the idle remote
     // connection then, or its socket would keep the process running.
     for (const event of ['end', 'close']) process.stdin.once(event, () => { workspace.close(); });

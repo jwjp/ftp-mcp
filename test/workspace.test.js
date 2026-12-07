@@ -164,6 +164,69 @@ test('upload requires preview and detects local or remote changes', async t => {
   assert.equal(files.get('src/a.php').toString(), 'newer');
 });
 
+test('a batch previews several files and uploads those that differ with one token', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'new', 'deep'), { recursive: true });
+  for (const [name, text] of [['a.php', 'new a'], ['same.php', 'same'], ['new/b.php', 'b'], ['new/deep/c.php', 'c']]) await fs.writeFile(path.join(root, name), text);
+  const files = new Map([['a.php', Buffer.from('old a')], ['same.php', Buffer.from('same')]]);
+  const dirs = new Set();
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files, dirs));
+  const preview = await workspace.previewUploadBatch(['a.php', 'same.php', 'new/b.php', 'new/deep/c.php']);
+  assert.equal(preview.changed, true);
+  assert.deepEqual(preview.files.map(file => [file.path, file.changed, file.createDirectories]), [
+    ['a.php', true, []], ['same.php', false, []], ['new/b.php', true, ['new']], ['new/deep/c.php', true, ['new', 'new/deep']]
+  ]);
+  assert.equal(preview.files[0].uploadToken, undefined);
+  // The token belongs to the batch tool, and works once.
+  await assert.rejects(workspace.upload('a.php', preview.uploadToken), /pass it to remote_upload_batch/);
+  const result = await workspace.uploadBatch(preview.uploadToken);
+  assert.equal(result.status, 'uploaded');
+  // Two files shared a missing directory; the first created it.
+  assert.deepEqual(result.files.map(file => [file.path, file.status, file.createdDirectories]), [
+    ['a.php', 'uploaded', undefined], ['new/b.php', 'uploaded', ['new']], ['new/deep/c.php', 'uploaded', ['new/deep']]
+  ]);
+  assert.deepEqual([...files].map(([name, data]) => [name, data.toString()]).sort(), [['a.php', 'new a'], ['new/b.php', 'b'], ['new/deep/c.php', 'c'], ['same.php', 'same']]);
+  await assert.rejects(workspace.uploadBatch(preview.uploadToken), /Run remote_preview_upload_batch again/);
+  // Nothing differs any more, so there is nothing to approve.
+  assert.deepEqual(await workspace.previewUploadBatch(['a.php', 'same.php']).then(again => [again.changed, again.uploadToken]), [false, null]);
+  const single = await fs.writeFile(path.join(root, 'a.php'), 'newer a').then(() => workspace.previewUpload('a.php'));
+  await assert.rejects(workspace.uploadBatch(single.uploadToken), /pass it to remote_upload with its path/);
+});
+
+test('a batch stops at the first file that fails and says where it stopped', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  for (const name of ['a.php', 'b.php', 'c.php', 'd.php']) await fs.writeFile(path.join(root, name), `new ${name}`);
+  const files = new Map(['a.php', 'b.php', 'c.php', 'd.php'].map(name => [name, Buffer.from(`old ${name}`)]));
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files));
+  const preview = await workspace.previewUploadBatch(['a.php', 'b.php', 'c.php', 'd.php']);
+  // Another writer changes one file between the preview and the upload.
+  files.set('c.php', Buffer.from('someone else'));
+  await assert.rejects(workspace.uploadBatch(preview.uploadToken), {
+    message: 'Uploaded a.php, b.php. c.php failed: Remote file changed since the preview. Not attempted: d.php. Preview the files that were not uploaded again.'
+  });
+  assert.deepEqual([...files].map(([name, data]) => [name, data.toString()]), [['a.php', 'new a.php'], ['b.php', 'new b.php'], ['c.php', 'someone else'], ['d.php', 'old d.php']]);
+  // An unexpected error is reported by its code only, as for one file.
+  const again = await workspace.previewUploadBatch(['d.php']);
+  const failing = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => ({ async access() { throw Object.assign(new Error('secret detail'), { code: 'ECONNREFUSED' }); }, close() {} }));
+  failing.previews = workspace.previews;
+  await assert.rejects(failing.uploadBatch(again.uploadToken), { message: 'd.php failed: Remote operation failed (ECONNREFUSED). Check connectivity and server settings. Preview the files that were not uploaded again.' });
+});
+
+test('a batch preview rejects bad lists and names the file an error is about', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'a.php'), 'a');
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(new Map([['dir/x', Buffer.from('x')]])));
+  await assert.rejects(workspace.previewUploadBatch([]), /between 1 and 20 files/);
+  await assert.rejects(workspace.previewUploadBatch(Array.from({ length: 21 }, (_, i) => `f${i}`)), /between 1 and 20 files/);
+  await assert.rejects(workspace.previewUploadBatch(['a.php', 'a.php']), /Name each file once/);
+  await assert.rejects(workspace.previewUploadBatch(['a.php', '.env']), /excluded/);
+  await assert.rejects(workspace.previewUploadBatch(['a.php', 'missing.php']), { message: 'missing.php: Local file does not exist.' });
+  assert.equal(workspace.previews.size, 0);
+});
+
 test('download enforces the byte cap even when the remote listing understates size', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -397,6 +460,30 @@ test('list pages through allowed entries in name order', async t => {
   assert.equal(last.truncated, false);
   assert.equal(last.nextCursor, null);
   assert.deepEqual(await workspace.list('', expected.at(-1)), { entries: [], truncated: false, nextCursor: null });
+});
+
+test('list names the files an interrupted upload left behind', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const backup = '.mcp-backup-11111111-2222-3333-4444-555555555555.tmp';
+  const stage = '.mcp-upload-11111111-2222-3333-4444-555555555555.tmp';
+  const files = new Map([
+    ['a.php', Buffer.from('x')],
+    [`src/${stage}`, Buffer.from('partial')],
+    [`src/${backup}`, Buffer.from('previous')],
+    // A local download's temporary name is not something an upload leaves.
+    ['src/.mcp-download-11111111-2222-3333-4444-555555555555.tmp', Buffer.from('x')],
+    ['src/b.php', Buffer.from('x')]
+  ]);
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files));
+  // A directory without leftovers answers as before.
+  assert.deepEqual(Object.keys(await workspace.list()), ['entries', 'truncated', 'nextCursor']);
+  const listed = await workspace.list('src');
+  assert.deepEqual(listed.entries.map(entry => entry.name), ['b.php']);
+  assert.deepEqual(listed.leftovers, [backup, stage]);
+  // They are named on every page, and stay out of reach of the tools.
+  assert.deepEqual((await workspace.list('src', 'b.php')).leftovers, [backup, stage]);
+  await assert.rejects(workspace.download(`src/${backup}`), /excluded/);
 });
 
 test('an acknowledged download of identical content reports unchanged and leaves no temporary file', async t => {

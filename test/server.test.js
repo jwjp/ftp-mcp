@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { failureMessage, redact } from '../src/server.js';
+import { checkConnection, failureMessage, redact } from '../src/server.js';
 
 test('unexpected errors expose only a safe code to the MCP client', () => {
   assert.match(failureMessage(Object.assign(new Error('550 /home/acct/site: denied'), { code: 550 })), /failed \(550\)\./);
@@ -9,6 +9,18 @@ test('unexpected errors expose only a safe code to the MCP client', () => {
     const message = failureMessage(Object.assign(new Error('detail'), { code }));
     assert.equal(message, 'Remote operation failed. Check connectivity and server settings.');
   }
+});
+
+test('--check reports the connection and what the tools can see', async () => {
+  const config = { protocol: 'sftp', host: 'example.com', port: 22, remoteRoot: '/site', localRoot: '/work/site' };
+  const lines = async listing => checkConnection({ config, async list(path) { assert.equal(path, ''); return listing; } });
+  assert.deepEqual(await lines({ entries: [{}, {}], truncated: false }), [
+    'Connected to example.com:22 over sftp.',
+    'Remote root /site: 2 entries visible to the tools.',
+    'Local root /work/site.'
+  ]);
+  assert.match((await lines({ entries: [{}], truncated: false }))[1], /: 1 entry visible/);
+  assert.match((await lines({ entries: Array(200).fill({}), truncated: true }))[1], /: 200 or more entries visible/);
 });
 
 test('stderr log redacts configured secrets', () => {

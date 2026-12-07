@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -42,6 +43,18 @@ if (protocol !== 'ftp') {
     assert.equal(result.isError, true, 'invalid server identity must be rejected');
     assert.match(result.content[0].text, protocol === 'sftp' ? /host key does not match SFTP_HOST_KEY_SHA256/ : /certificate could not be verified \(DEPTH_ZERO_SELF_SIGNED_CERT\)/);
   });
+}
+
+// The settings test a user runs in a terminal connects and lists the root.
+{
+  const [command, args] = cli ? [cli, ['--check']] : [process.execPath, [serverFile, '--check']];
+  const env = { ...process.env, REMOTE_PROTOCOL: protocol, REMOTE_HOST: '127.0.0.1', REMOTE_PORT: port, REMOTE_USER: 'fixture', REMOTE_PASSWORD: protocol === 'sftp' ? '' : 'fixture-password', REMOTE_ROOT: '/', LOCAL_ROOT: localRoot, SFTP_PRIVATE_KEY_FILE: key, SFTP_HOST_KEY_SHA256: fingerprint, ...(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}) };
+  // npm's .cmd shim on Windows needs a shell.
+  const output = await new Promise((resolve, reject) => {
+    execFile(command, args, { env, timeout: 30_000, shell: process.platform === 'win32' && Boolean(cli) }, (error, stdout, stderr) => error ? reject(new Error(`--check failed: ${stderr}`)) : resolve(stdout));
+  });
+  assert.match(output, new RegExp(`^Connected to 127[.]0[.]0[.]1:${port} over ${protocol}[.]`));
+  assert.match(output, /Remote root [/]: 3 entries visible to the tools[.]/);
 }
 
 // A wrong password names the settings to check, not just an error code.
@@ -143,10 +156,24 @@ await withClient({ REMOTE_ALLOW_DELETE: 'true', ...(ca ? { NODE_EXTRA_CA_CERTS: 
   assert.equal(tree.truncated, false);
   await fs.rm(path.join(localRoot, 'new', 'deep', 'draft.txt'));
 
+  // Several files with one preview and one upload. Two share a directory
+  // that does not exist yet, and one is already up to date.
+  await fs.mkdir(path.join(localRoot, 'batch'));
+  await fs.writeFile(path.join(localRoot, 'batch', 'one.txt'), 'one');
+  await fs.writeFile(path.join(localRoot, 'batch', 'two.txt'), 'two');
+  const batchPreview = await invoke('remote_preview_upload_batch', { paths: ['batch/one.txt', 'batch/two.txt', name] });
+  assert.deepEqual(batchPreview.files.map(file => [file.path, file.changed, file.createDirectories]), [['batch/one.txt', true, ['batch']], ['batch/two.txt', true, ['batch']], [name, false, []]]);
+  const batchUpload = await invoke('remote_upload_batch', { uploadToken: batchPreview.uploadToken });
+  assert.deepEqual(batchUpload.files.map(file => [file.path, file.status, file.createdDirectories, file.warning]), [['batch/one.txt', 'uploaded', ['batch'], undefined], ['batch/two.txt', 'uploaded', undefined, undefined]]);
+  assert.deepEqual((await invoke('remote_list', { path: 'batch' })).entries.map(entry => entry.name), ['one.txt', 'two.txt']);
+  const reused = await call('remote_upload_batch', { uploadToken: batchPreview.uploadToken });
+  assert.equal(reused.isError, true);
+  assert.match(reused.content[0].text, /^Run remote_preview_upload_batch again/);
+
   // Delete one remote file after previewing exactly that version.
   const deletion = await invoke('remote_preview_delete', { path: 'obsolete.txt' });
   assert.equal(deletion.sha256, hash(Buffer.from('remove me')));
   const deleted = await invoke('remote_delete', { path: 'obsolete.txt', deleteToken: deletion.deleteToken });
   assert.equal(deleted.status, 'deleted');
-  assert.deepEqual((await invoke('remote_list', {})).entries.map(entry => entry.name).sort(), ['inventory', 'new', name]);
+  assert.deepEqual((await invoke('remote_list', {})).entries.map(entry => entry.name).sort(), ['batch', 'inventory', 'new', name]);
 });

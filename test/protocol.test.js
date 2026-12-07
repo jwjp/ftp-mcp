@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
@@ -33,13 +34,17 @@ for (const mode of ['legacy', 'auto']) {
     try {
       await client.connect(transport);
       const tools = await client.listTools();
-      assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_compare', 'remote_download', 'remote_list', 'remote_preview_upload', 'remote_upload']);
+      assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_compare', 'remote_download', 'remote_list', 'remote_preview_upload', 'remote_preview_upload_batch', 'remote_upload', 'remote_upload_batch']);
       const list = tools.tools.find(tool => tool.name === 'remote_list');
       assert.deepEqual(Object.keys(list.inputSchema.properties).sort(), ['cursor', 'path']);
       assert.ok(!list.inputSchema.required?.includes('cursor'), 'cursor must be optional');
       for (const tool of tools.tools) assert.equal(tool.outputSchema?.type, 'object', `${tool.name} declares its output`);
       const upload = tools.tools.find(tool => tool.name === 'remote_upload');
       assert.deepEqual(upload.outputSchema.required.sort(), ['bytes', 'path', 'sha256', 'status']);
+      const batch = tools.tools.find(tool => tool.name === 'remote_upload_batch');
+      assert.deepEqual(batch.outputSchema.required.sort(), ['files', 'status']);
+      assert.deepEqual(batch.outputSchema.properties.files.items.required.sort(), ['bytes', 'path', 'sha256', 'status']);
+      assert.equal(batch.annotations.destructiveHint, true);
       const blocked = await client.callTool({ name: 'remote_download', arguments: { path: '../secret' } });
       assert.equal(blocked.isError, true);
       assert.match(blocked.content[0].text, /relative POSIX|parent/i);
@@ -53,6 +58,23 @@ for (const mode of ['legacy', 'auto']) {
   });
 }
 
+test('--check exits with an error and no secrets when the server cannot be reached', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-protocol-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const run = env => new Promise(resolve => {
+    execFile(process.execPath, [serverFile, '--check'], { env: { ...process.env, ...env }, timeout: 20_000 }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr }));
+  });
+  // Port 9 on loopback refuses the connection at once.
+  const unreachable = await run({ REMOTE_PROTOCOL: 'ftp', REMOTE_HOST: '127.0.0.1', REMOTE_PORT: '9', REMOTE_USER: 'test', REMOTE_PASSWORD: 'check-secret', REMOTE_ROOT: '/', LOCAL_ROOT: root });
+  assert.equal(unreachable.code, 1);
+  assert.equal(unreachable.stdout, '');
+  assert.match(unreachable.stderr, /Remote operation failed \(E[A-Z]+\)\. Check connectivity and server settings\./);
+  assert.doesNotMatch(unreachable.stderr, /check-secret/);
+  const misconfigured = await run({ REMOTE_PROTOCOL: 'ftp', REMOTE_HOST: '', REMOTE_USER: 'test', REMOTE_PASSWORD: 'p', REMOTE_ROOT: '/', LOCAL_ROOT: root });
+  assert.equal(misconfigured.code, 1);
+  assert.match(misconfigured.stderr, /Missing REMOTE_HOST\./);
+});
+
 test('delete tools are registered only when REMOTE_ALLOW_DELETE is true', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-protocol-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -65,7 +87,7 @@ test('delete tools are registered only when REMOTE_ALLOW_DELETE is true', async 
   try {
     await client.connect(transport);
     const tools = await client.listTools();
-    assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_compare', 'remote_delete', 'remote_download', 'remote_list', 'remote_preview_delete', 'remote_preview_upload', 'remote_upload']);
+    assert.deepEqual(tools.tools.map(tool => tool.name).sort(), ['remote_compare', 'remote_delete', 'remote_download', 'remote_list', 'remote_preview_delete', 'remote_preview_upload', 'remote_preview_upload_batch', 'remote_upload', 'remote_upload_batch']);
     const remove = tools.tools.find(tool => tool.name === 'remote_delete');
     assert.equal(remove.annotations.destructiveHint, true);
     assert.match(client.getInstructions(), /remote_preview_delete/);
