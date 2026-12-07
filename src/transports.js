@@ -14,8 +14,11 @@ import { UserError } from './paths.js';
 export const PING_TIMEOUT_MS = 5_000;
 
 // ssh2 sets a new file's mode explicitly after opening it, 0666 by default,
-// which bypasses the server's umask and leaves the file world-writable. A
-// replacement gets the previous file's mode afterwards; a new file keeps this.
+// which bypasses the server's umask and leaves the file world-writable.
+// The staged file is private, so other accounts on the server cannot read a
+// replacement for a private file while it is uploaded and verified. Before
+// the rename it gets the previous file's mode, or this one if it is new.
+export const SFTP_STAGE_MODE = 0o600;
 export const SFTP_NEW_FILE_MODE = 0o644;
 
 // Node.js TLS verification failures, such as DEPTH_ZERO_SELF_SIGNED_CERT,
@@ -88,10 +91,12 @@ export class FtpTransport {
     if (this.config.ftpReplaceMode !== 'backup') {
       try { await this.client.rename(from, to); }
       catch (error) {
-        // A numeric code is the server's own reply, so the rename did not
-        // happen. Anything else, such as a timeout, leaves the result unknown.
+        // A numeric code is the server's own reply to RNFR or RNTO, so the
+        // rename did not happen. Refusing to overwrite is the usual reason but
+        // not the only one. Anything else, such as a timeout, leaves the
+        // result unknown.
         if (typeof error?.code === 'number') {
-          throw new UserError(`The FTP server refused to rename over the existing file (${error.code}); ${to} was not replaced. If the server does not allow overwriting by rename, set REMOTE_FTP_REPLACE_MODE=backup, which leaves a brief interval when the target name is absent.`, { cause: error });
+          throw new UserError(`The FTP server rejected the rename (${error.code}); ${to} was not replaced. If the server does not allow renaming over an existing file, set REMOTE_FTP_REPLACE_MODE=backup, which leaves a brief interval when the target name is absent.`, { cause: error });
         }
         throw new UserError(`Direct FTP replacement could not be confirmed; inspect ${to} before retrying.`, { cause: error });
       }
@@ -153,6 +158,8 @@ export class FtpTransport {
 
 export class SftpTransport {
   #timeoutError = null;
+  // FTP has no such setting: its server decides the mode of a new file.
+  newFileMode = SFTP_NEW_FILE_MODE;
 
   constructor(config, client = new SftpClient('ftp-workspace-mcp', { error() {}, end() {}, close() {} })) {
     this.config = config;
@@ -248,7 +255,7 @@ export class SftpTransport {
             yield chunk;
           }
         })(), { objectMode: false });
-        return this.client.put(counted, this.remote(relative), { writeStreamOptions: { mode: SFTP_NEW_FILE_MODE } });
+        return this.client.put(counted, this.remote(relative), { writeStreamOptions: { mode: SFTP_STAGE_MODE } });
       });
     } catch (error) {
       throw source.errored ?? error;

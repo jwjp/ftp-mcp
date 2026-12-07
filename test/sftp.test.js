@@ -102,7 +102,7 @@ test('SFTP transfers time out on inactivity, not on total duration', async t => 
     },
     async put(source, remote, options) {
       // ssh2 would otherwise chmod the new file to 0666, past the umask.
-      assert.deepEqual(options, { writeStreamOptions: { mode: 0o644 } });
+      assert.deepEqual(options, { writeStreamOptions: { mode: 0o600 } });
       stored.set(remote, Buffer.concat(await source.toArray()));
     }
   });
@@ -174,7 +174,7 @@ test('SFTP transport verifies host key and supports single-file workflow', async
       return dir === '/project' ? [...names.values(), { name: 'link', type: 'l', size: 0 }] : [...names.values()];
     },
     async get(remote, target) { target.end(files.get(remote)); await once(target, 'finish'); },
-    async put(source, remote) { files.set(remote, Buffer.concat(await source.toArray())); },
+    async put(source, remote, options) { files.set(remote, Buffer.concat(await source.toArray())); modes.set(remote, options.writeStreamOptions.mode); },
     async posixRename(from, to) { files.set(to, files.get(from)); files.delete(from); modes.set(to, modes.get(from)); },
     async rename(from, to) { files.set(to, files.get(from)); files.delete(from); modes.set(to, modes.get(from)); },
     async delete(remote) { files.delete(remote); },
@@ -201,10 +201,31 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   assert.ok(preview.uploadToken);
   assert.equal((await workspace.upload('src/a.php', preview.uploadToken)).status, 'uploaded');
   assert.equal(files.get('/project/src/a.php').toString(), 'new');
-  // Each staged replacement got the private file's permissions, including
-  // the first one that the server could not rename into place.
-  assert.deepEqual(chmods, [['/project/src/stage', 0o600], ['/project/src/stage', 0o600]]);
+  // The staged file is created private, so the private target's permissions
+  // need no change, and no other account could read the staged content.
+  assert.deepEqual(chmods, []);
   assert.equal(modes.get('/project/src/a.php'), 0o600);
+  // A new file leaves its private staging mode right before the rename.
+  await fs.writeFile(path.join(local, 'src', 'b.php'), 'fresh');
+  const fresh = await workspace.previewUpload('src/b.php');
+  const created = await workspace.upload('src/b.php', fresh.uploadToken);
+  assert.equal(created.warning, undefined);
+  assert.deepEqual(chmods, [['/project/src/stage', 0o644]]);
+  assert.equal(modes.get('/project/src/b.php'), 0o644);
+  // A replacement of a public file gets that file's permissions back.
+  await fs.writeFile(path.join(local, 'src', 'b.php'), 'fresh again');
+  const again = await workspace.previewUpload('src/b.php');
+  await workspace.upload('src/b.php', again.uploadToken);
+  assert.deepEqual(chmods.at(-1), ['/project/src/stage', 0o644]);
+  assert.equal(modes.get('/project/src/b.php'), 0o644);
+  // A server that refuses the change leaves the new file private and says so.
+  fake.chmod = async () => { throw new Error('permission denied'); };
+  await fs.writeFile(path.join(local, 'src', 'c.php'), 'private by refusal');
+  const refused = await workspace.previewUpload('src/c.php');
+  const kept = await workspace.upload('src/c.php', refused.uploadToken);
+  assert.equal(kept.status, 'uploaded');
+  assert.match(kept.warning, /refused to set the new file's permissions \(644\); check src\/c\.php/);
+  assert.equal(modes.get('/project/src/c.php'), 0o600);
 });
 
 test('SFTP transport reads a private key file without exposing it in results', async t => {

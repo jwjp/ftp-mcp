@@ -528,16 +528,22 @@ export class FtpWorkspace {
   // A replacement is a new file, so it would get the server's default
   // permissions. Give the staged file the target's permission bits before the
   // rename, so a private file such as a 0600 configuration stays private.
+  // Without a target, the file is new: a transport that stages privately
+  // names the mode it should end up with, and others leave the server's.
   // An FTP listing already carries the permission bits, so the entries read
   // during this upload answer without another LIST. Other transports, and
   // listings without bits, ask the server.
-  async #copyMode(client, target, staged) {
+  async #setMode(client, relative, target, staged) {
     const modeOf = async ({ relative, entry }) => client.modeFromListing?.(entry) ?? client.mode(relative);
-    const mode = await modeOf(target);
-    const relative = target.relative;
+    const mode = target ? await modeOf(target) : client.newFileMode ?? null;
     if (mode === null || mode === await modeOf(staged)) return null;
     try { await client.chmod(staged.relative, mode); }
-    catch { return `Upload succeeded, but the server refused to keep the previous permissions (${mode.toString(8).padStart(3, '0')}); check ${relative}.`; }
+    catch {
+      const octal = mode.toString(8).padStart(3, '0');
+      return target
+        ? `Upload succeeded, but the server refused to keep the previous permissions (${octal}); check ${relative}.`
+        : `Upload succeeded, but the server refused to set the new file's permissions (${octal}); check ${relative}.`;
+    }
     return null;
   }
 
@@ -568,7 +574,7 @@ export class FtpWorkspace {
       const targetEntry = await this.#remoteEntry(client, relative);
       const latestRemote = targetEntry ? await this.#readRemote(client, relative, targetEntry) : null;
       if ((latestRemote?.sha256 ?? null) !== preview.remoteSha256) throw new UserError('Remote file changed during upload.');
-      const permissionWarning = latestRemote ? await this.#copyMode(client, { relative, entry: targetEntry }, { relative: staged, entry: stagedEntry }) : null;
+      const permissionWarning = await this.#setMode(client, relative, latestRemote ? { relative, entry: targetEntry } : null, { relative: staged, entry: stagedEntry });
       const backup = await client.rename(staged, relative, latestRemote !== null);
       return { backup, stagedFile, permissionWarning };
     } catch (error) {

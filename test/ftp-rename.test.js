@@ -71,7 +71,7 @@ test('direct FTP replacement keeps the target name present', async () => {
 test('direct FTP replacement refuses a server without overwrite support without moving the target', async () => {
   const files = new Map([['target', 'old'], ['stage', 'new']]);
   const transport = new FtpTransport({}, rejectingOverwrite(files));
-  await assert.rejects(transport.rename('stage', 'target', true), /The FTP server refused to rename over the existing file \(550\); target was not replaced\..*REMOTE_FTP_REPLACE_MODE=backup/);
+  await assert.rejects(transport.rename('stage', 'target', true), /The FTP server rejected the rename \(550\); target was not replaced\..*REMOTE_FTP_REPLACE_MODE=backup/);
   assert.deepEqual([...files], [['target', 'old'], ['stage', 'new']]);
 });
 

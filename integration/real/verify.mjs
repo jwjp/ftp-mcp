@@ -9,7 +9,9 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { loadConfig } from '../../src/config.js';
+import { createTransport } from '../../src/transports.js';
 import { FtpWorkspace } from '../../src/workspace.js';
 
 const [protocol, port, scenario] = process.argv.slice(2);
@@ -23,15 +25,16 @@ async function open(replaceMode) {
   for (const directory of [base, local]) await fs.rm(directory, { recursive: true, force: true });
   await fs.mkdir(remote, { recursive: true });
   await fs.mkdir(local, { recursive: true });
-  const workspace = new FtpWorkspace(loadConfig({
+  const config = loadConfig({
     REMOTE_PROTOCOL: protocol, REMOTE_HOST: '127.0.0.1', REMOTE_PORT: port,
     REMOTE_USER: 'fixture', REMOTE_PASSWORD: 'fixture-password',
     REMOTE_ROOT: remote, LOCAL_ROOT: local,
     REMOTE_FTP_REPLACE_MODE: replaceMode, REMOTE_ALLOW_DELETE: 'true',
     SFTP_HOST_KEY_SHA256: process.env.SFTP_HOST_KEY_SHA256
-  }));
+  });
+  const workspace = new FtpWorkspace(config);
   return {
-    workspace, remote, local,
+    workspace, remote, local, config,
     // The server acts as the fixture user, which must own what it changes.
     own: () => execFileSync('chown', ['-R', '-h', 'fixture:fixture', base]),
     async put(relative) {
@@ -46,7 +49,7 @@ async function open(replaceMode) {
 }
 
 async function overwrite(replaceMode) {
-  const { workspace, remote, local, own, put, leftovers } = await open(replaceMode);
+  const { workspace, remote, local, config, own, put, leftovers } = await open(replaceMode);
   const directories = ['sp ace', '한글', '-dash'];
   await fs.writeFile(`${remote}/target.txt`, 'old');
   await fs.chmod(`${remote}/target.txt`, 0o600);
@@ -55,6 +58,17 @@ async function overwrite(replaceMode) {
   await fs.symlink('/etc/hostname', `${remote}/link.txt`);
   await fs.symlink('/etc', `${remote}/linkdir`);
   own();
+
+  // Over SFTP a staged file is private while it is uploaded and verified.
+  if (protocol === 'sftp') {
+    const transport = createTransport(config);
+    await transport.access();
+    await transport.cd(remote);
+    await transport.uploadFrom(Readable.from([Buffer.from('staged')]), 'staged.tmp');
+    assert.equal(await modeOf(`${remote}/staged.tmp`), 0o600);
+    await transport.remove('staged.tmp');
+    await transport.close();
+  }
 
   // A replacement keeps the private file's permission bits.
   await fs.writeFile(`${local}/target.txt`, 'new content');
@@ -112,7 +126,7 @@ async function refuse() {
   await fs.chmod(`${direct.remote}/target.txt`, 0o600);
   direct.own();
   await fs.writeFile(`${direct.local}/target.txt`, 'new content');
-  await assert.rejects(direct.put('target.txt'), /The FTP server refused to rename over the existing file \(550\); target\.txt was not replaced\./);
+  await assert.rejects(direct.put('target.txt'), /The FTP server rejected the rename \(550\); target\.txt was not replaced\./);
   assert.equal(await read(`${direct.remote}/target.txt`), 'old');
   assert.equal(await modeOf(`${direct.remote}/target.txt`), 0o600);
   assert.deepEqual(await fs.readdir(direct.remote), ['target.txt']);

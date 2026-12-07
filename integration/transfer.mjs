@@ -44,7 +44,7 @@ if (replaceMode === 'refuse') {
     const token = JSON.parse(preview.content[0].text).uploadToken;
     const upload = await call('remote_upload', { path: 'target.txt', uploadToken: token });
     assert.equal(upload.isError, true);
-    assert.match(upload.content[0].text, /^The FTP server refused to rename over the existing file \(550\); target\.txt was not replaced\./);
+    assert.match(upload.content[0].text, /^The FTP server rejected the rename \(550\); target\.txt was not replaced\./);
   });
   process.exit(0);
 }
