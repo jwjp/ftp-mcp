@@ -1,11 +1,14 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { readKnownHostKeys } from './known-hosts.js';
 import { relativePath, UserError, withinRoot } from './paths.js';
 
 export const DEFAULT_SFTP_TIMEOUT_MS = 30_000;
 export const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 
-export function loadConfig(env = process.env) {
+// `home` is where the user's .ssh/known_hosts is looked up.
+export function loadConfig(env = process.env, { home = os.homedir() } = {}) {
   // MCP clients often substitute an unset variable reference such as
   // "${MY_REMOTE_HOST}" with an empty string, and a hand-edited value may be
   // only spaces. Treat blank values as unset so they fall back to legacy names
@@ -59,6 +62,7 @@ export function loadConfig(env = process.env) {
 
   let sftpPrivateKeyFile = null;
   let sftpHostKeySha256 = null;
+  let sftpKnownHostKeys = [];
   let sftpTimeoutMs = DEFAULT_SFTP_TIMEOUT_MS;
   if (protocol === 'sftp') {
     sftpTimeoutMs = Number(env.SFTP_TIMEOUT_MS || DEFAULT_SFTP_TIMEOUT_MS);
@@ -73,8 +77,16 @@ export function loadConfig(env = process.env) {
     }
     if (!password && !sftpPrivateKeyFile) throw new UserError('Set REMOTE_PASSWORD or SFTP_PRIVATE_KEY_FILE for SFTP.');
     const fingerprint = env.SFTP_HOST_KEY_SHA256?.replace(/^SHA256:/u, '').replace(/=$/u, '');
-    if (!fingerprint || !/^[A-Za-z0-9+/]{43}$/u.test(fingerprint)) throw new UserError('Set SFTP_HOST_KEY_SHA256 to the trusted SSH host key SHA-256 fingerprint.');
-    sftpHostKeySha256 = fingerprint;
+    if (fingerprint === undefined) {
+      // Without a pinned fingerprint, trust what the user already trusted
+      // with ssh. If that is nothing, the connection is refused with the
+      // fingerprint the server presented, so the user can check and pin it.
+      sftpKnownHostKeys = readKnownHostKeys(home, host, port);
+    } else if (!/^[A-Za-z0-9+/]{43}$/u.test(fingerprint)) {
+      throw new UserError('SFTP_HOST_KEY_SHA256 must be an SSH host key SHA-256 fingerprint, as in SHA256:....');
+    } else {
+      sftpHostKeySha256 = fingerprint;
+    }
   } else if (!password) {
     throw new UserError('Missing REMOTE_PASSWORD.');
   } else if (/[\r\n\x00]/u.test(password)) {
@@ -86,6 +98,6 @@ export function loadConfig(env = process.env) {
     secure: protocol === 'ftps' ? true : protocol === 'ftps-implicit' ? 'implicit' : false,
     remoteRoot: root, localRoot, extra, maxBytes, idleTimeoutMs, allowDelete,
     sftpPrivateKeyFile, sftpPassphrase: env.SFTP_PASSPHRASE,
-    sftpHostKeySha256, sftpTimeoutMs, warnings
+    sftpHostKeySha256, sftpKnownHostKeys, sftpTimeoutMs, warnings
   };
 }

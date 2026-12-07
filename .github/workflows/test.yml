@@ -51,7 +51,7 @@ jobs:
         timeout-minutes: 5
   # Real servers show what the Python fixtures of the integration suite only
   # model: the mode a new file gets, a server's reply to a rename over an
-  # existing file, and how it lists symlinks and unusual names.
+  # existing file, how it lists symlinks and unusual names, and FTP over TLS.
   real-servers:
     strategy:
       fail-fast: false

@@ -26,7 +26,8 @@ const listOutput = z.object({
     modifiedAt: z.string().nullable()
   })),
   truncated: z.boolean(),
-  nextCursor: z.string().nullable()
+  nextCursor: z.string().nullable(),
+  leftovers: z.array(z.string()).optional()
 });
 const compareOutput = z.object({
   path: z.string(),
@@ -113,7 +114,7 @@ export function createServer(workspace) {
         : 'There are no delete or recursive sync tools.')
   });
   server.registerTool('remote_list', {
-    description: `List up to ${LIST_LIMIT} allowed entries in one remote directory, sorted by name. Use an empty path for the configured root. If truncated is true, pass nextCursor as cursor with the same path.`,
+    description: `List up to ${LIST_LIMIT} allowed entries in one remote directory, sorted by name. Use an empty path for the configured root. If truncated is true, pass nextCursor as cursor with the same path. leftovers, when present, names files an interrupted upload left in this directory, or that an upload running right now is using: .mcp-upload-* is a partial copy, and .mcp-backup-* is the previous version of a file whose replacement did not finish. These tools cannot read or remove them, so tell the user.`,
     inputSchema: z.object({ path: relativeInput.default(''), cursor: relativeInput.optional() }),
     outputSchema: listOutput,
     annotations: { readOnlyHint: true }
