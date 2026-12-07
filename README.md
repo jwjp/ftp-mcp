@@ -186,7 +186,7 @@ docker build --build-arg FTPD=vsftpd -t real-server integration/real
 docker run --rm -v "$PWD:/repo:ro" real-server bash /repo/integration/real/start.sh
 ```
 
-Use `FTPD=proftpd-core` for ProFTPD. For `FTPD=pure-ftpd`, add `--cap-add=SYS_NICE --cap-add=DAC_READ_SEARCH` to `docker run`, or the server exits at startup. The `Test` workflow runs all three.
+Use `FTPD=proftpd-core` for ProFTPD. For `FTPD=pure-ftpd`, add `--cap-add=SYS_NICE --cap-add=DAC_READ_SEARCH` to `docker run`, or the server exits at startup. Each run checks plain FTP, FTP over TLS with a certificate made for the run, and SFTP. The `Test` workflow runs all three.
 
 To test an npm tarball locally, run `npm pack` and pass the printed filename to `python integration/run.py --package <filename>`. The integration suite installs the tarball in a temporary directory and starts the installed `ftp-workspace-mcp` command.
 
