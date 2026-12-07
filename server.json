@@ -62,7 +62,7 @@
         },
         {
           "name": "SFTP_HOST_KEY_SHA256",
-          "description": "Required for SFTP: trusted SSH host key fingerprint, SHA256:..."
+          "description": "SFTP: trusted SSH host key fingerprint, SHA256:...; without it, the keys in ~/.ssh/known_hosts for the server are trusted"
         },
         {
           "name": "SFTP_PRIVATE_KEY_FILE",

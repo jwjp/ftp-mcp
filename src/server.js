@@ -28,7 +28,8 @@ const listOutput = z.object({
     modifiedAt: z.string().nullable()
   })),
   truncated: z.boolean(),
-  nextCursor: z.string().nullable()
+  nextCursor: z.string().nullable(),
+  leftovers: z.array(z.string()).optional()
 });
 const compareOutput = z.object({
   path: z.string(),
@@ -123,7 +124,7 @@ export function createServer(workspace) {
         : 'There are no delete or recursive sync tools.')
   });
   server.registerTool('remote_list', {
-    description: `List up to ${LIST_LIMIT} allowed entries in one remote directory, sorted by name. Use an empty path for the configured root. If truncated is true, pass nextCursor as cursor with the same path.`,
+    description: `List up to ${LIST_LIMIT} allowed entries in one remote directory, sorted by name. Use an empty path for the configured root. If truncated is true, pass nextCursor as cursor with the same path. leftovers, when present, names files an interrupted upload left in this directory, or that an upload running right now is using: .mcp-upload-* is a partial copy, and .mcp-backup-* is the previous version of a file whose replacement did not finish. These tools cannot read or remove them, so tell the user.`,
     inputSchema: z.object({ path: relativeInput.default(''), cursor: relativeInput.optional() }),
     outputSchema: listOutput,
     annotations: { readOnlyHint: true }
@@ -183,11 +184,36 @@ export function createServer(workspace) {
   return server;
 }
 
+// What `ftp-workspace-mcp --check` prints after it connected with the
+// configured settings and listed the remote root. It changes nothing.
+export async function checkConnection(workspace) {
+  const { protocol, host, port, remoteRoot, localRoot } = workspace.config;
+  const { entries, truncated } = await workspace.list('');
+  return [
+    `Connected to ${host}:${port} over ${protocol}.`,
+    `Remote root ${remoteRoot}: ${entries.length}${truncated ? ' or more' : ''} ${entries.length === 1 && !truncated ? 'entry' : 'entries'} visible to the tools.`,
+    `Local root ${localRoot}.`
+  ];
+}
+
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync.native(import.meta.filename) === realpathSync.native(process.argv[1])) {
   try {
     const config = loadConfig();
     for (const warning of config.warnings) console.error(`[ftp-workspace-mcp] Warning: ${warning}`);
     const workspace = new FtpWorkspace(config);
+    if (process.argv.includes('--check')) {
+      // A settings test to run in a terminal, without an MCP client.
+      try {
+        for (const line of await checkConnection(workspace)) console.log(line);
+      } catch (error) {
+        if (error instanceof UserError) throw error;
+        console.error(redact(error?.message ?? error, [config.password, config.sftpPassphrase]));
+        throw new UserError(failureMessage(error));
+      } finally {
+        await workspace.close();
+      }
+      process.exit(0);
+    }
     // The client closes stdin to end the session. Close the idle remote
     // connection then, or its socket would keep the process running.
     for (const event of ['end', 'close']) process.stdin.once(event, () => { workspace.close(); });

@@ -16,6 +16,12 @@ wait_for() {
   return 1
 }
 
+# A certificate for 127.0.0.1 that the FTPS checks trust as their own CA.
+mkdir -p /tmp/tls
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 \
+  -keyout /tmp/tls/key.pem -out /tmp/tls/cert.pem 2>/dev/null
+verify_ftps() { NODE_EXTRA_CA_CERTS=/tmp/tls/cert.pem node "$here/verify.mjs" ftps "$@"; }
+
 if command -v vsftpd >/dev/null; then
   cat > /tmp/vsftpd.conf <<'EOF'
 listen=YES
@@ -33,6 +39,18 @@ EOF
   vsftpd /tmp/vsftpd.conf &
   wait_for 2121
   verify ftp 2121 overwrite
+  # A second instance that requires TLS for logins and data.
+  sed 's/^listen_port=.*/listen_port=2122/' /tmp/vsftpd.conf > /tmp/vsftpd-tls.conf
+  cat >> /tmp/vsftpd-tls.conf <<'EOF'
+ssl_enable=YES
+rsa_cert_file=/tmp/tls/cert.pem
+rsa_private_key_file=/tmp/tls/key.pem
+force_local_logins_ssl=YES
+force_local_data_ssl=YES
+EOF
+  vsftpd /tmp/vsftpd-tls.conf &
+  wait_for 2122
+  verify_ftps 2122 overwrite
 elif command -v proftpd >/dev/null; then
   sed -i 's/^Port.*/Port 2121/' /etc/proftpd/proftpd.conf
   proftpd -n &
@@ -46,10 +64,34 @@ elif command -v proftpd >/dev/null; then
   proftpd -n &
   wait_for 2121
   verify ftp 2121 refuse
+  kill $!
+  wait $! || true
+  # The server with overwriting allowed again, and TLS required on the
+  # control and data connections.
+  sed -i 's/^\(\s*AllowOverwrite\).*/\1 on/' /etc/proftpd/proftpd.conf
+  cat >> /etc/proftpd/proftpd.conf <<'EOF'
+LoadModule mod_tls.c
+<IfModule mod_tls.c>
+  TLSEngine on
+  TLSRSACertificateFile /tmp/tls/cert.pem
+  TLSRSACertificateKeyFile /tmp/tls/key.pem
+  TLSRequired on
+</IfModule>
+EOF
+  proftpd -n &
+  wait_for 2121
+  verify_ftps 2121 overwrite
 elif command -v pure-ftpd >/dev/null; then
   /usr/sbin/pure-ftpd -S 127.0.0.1,2121 -l unix -E &
   wait_for 2121
   verify ftp 2121 overwrite
+  # A second instance that refuses a session without TLS. Pure-FTPd reads
+  # the key and the certificate from one fixed file.
+  mkdir -p /etc/ssl/private
+  cat /tmp/tls/key.pem /tmp/tls/cert.pem > /etc/ssl/private/pure-ftpd.pem
+  /usr/sbin/pure-ftpd -S 127.0.0.1,2122 -l unix -E -Y 2 &
+  wait_for 2122
+  verify_ftps 2122 overwrite
 else
   echo "No FTP server is installed in this image." >&2
   exit 1
@@ -64,6 +106,12 @@ for modes in 022:644 002:664 077:600; do
   server=$!
   wait_for 2222
   verify sftp 2222 overwrite "${modes#*:}"
+  if [ "$modes" = 022:644 ]; then
+    # Without a pinned fingerprint, the keys ssh records are the trusted ones.
+    ssh-keyscan -p 2222 127.0.0.1 > /tmp/known_hosts 2>/dev/null
+    ssh-keyscan -H -p 2222 127.0.0.1 > /tmp/known_hosts.hashed 2>/dev/null
+    node "$here/host-key.mjs" 2222 "$SFTP_HOST_KEY_SHA256" /tmp/known_hosts /tmp/known_hosts.hashed
+  fi
   kill "$server"
   wait "$server" || true
 done

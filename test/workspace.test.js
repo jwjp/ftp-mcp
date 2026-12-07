@@ -462,6 +462,30 @@ test('list pages through allowed entries in name order', async t => {
   assert.deepEqual(await workspace.list('', expected.at(-1)), { entries: [], truncated: false, nextCursor: null });
 });
 
+test('list names the files an interrupted upload left behind', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const backup = '.mcp-backup-11111111-2222-3333-4444-555555555555.tmp';
+  const stage = '.mcp-upload-11111111-2222-3333-4444-555555555555.tmp';
+  const files = new Map([
+    ['a.php', Buffer.from('x')],
+    [`src/${stage}`, Buffer.from('partial')],
+    [`src/${backup}`, Buffer.from('previous')],
+    // A local download's temporary name is not something an upload leaves.
+    ['src/.mcp-download-11111111-2222-3333-4444-555555555555.tmp', Buffer.from('x')],
+    ['src/b.php', Buffer.from('x')]
+  ]);
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files));
+  // A directory without leftovers answers as before.
+  assert.deepEqual(Object.keys(await workspace.list()), ['entries', 'truncated', 'nextCursor']);
+  const listed = await workspace.list('src');
+  assert.deepEqual(listed.entries.map(entry => entry.name), ['b.php']);
+  assert.deepEqual(listed.leftovers, [backup, stage]);
+  // They are named on every page, and stay out of reach of the tools.
+  assert.deepEqual((await workspace.list('src', 'b.php')).leftovers, [backup, stage]);
+  await assert.rejects(workspace.download(`src/${backup}`), /excluded/);
+});
+
 test('an acknowledged download of identical content reports unchanged and leaves no temporary file', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

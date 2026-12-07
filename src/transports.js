@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import { Client as FtpClient, FileType } from 'basic-ftp';
 import SftpClient from 'ssh2-sftp-client';
 import { DEFAULT_SFTP_TIMEOUT_MS } from './config.js';
+import { hostKeyAlgorithms } from './known-hosts.js';
 import { UserError } from './paths.js';
 
 // How long a reused idle connection may take to answer a keepalive check
@@ -36,10 +37,20 @@ function ftpAccessError(error) {
   return error;
 }
 
-function sftpAccessError(error) {
+// `presented` is the fingerprint of the key the server showed, if it got
+// that far.
+function sftpAccessError(error, config, presented) {
   const message = String(error?.message ?? '');
   if (message.includes('Host denied')) {
-    return new UserError("The SFTP server's host key does not match SFTP_HOST_KEY_SHA256. Confirm the fingerprint through your hosting provider before changing it; a mismatch can mean the connection is being intercepted.", { cause: error });
+    const intercepted = 'a mismatch can mean the connection is being intercepted.';
+    if (config.sftpHostKeySha256) {
+      return new UserError(`The SFTP server's host key does not match SFTP_HOST_KEY_SHA256. Confirm the fingerprint through your hosting provider before changing it; ${intercepted}`, { cause: error });
+    }
+    if (config.sftpKnownHostKeys?.length) {
+      return new UserError(`The SFTP server's host key does not match the one recorded for ${config.host} in ~/.ssh/known_hosts. Confirm the server's fingerprint through your hosting provider before trusting it; ${intercepted}`, { cause: error });
+    }
+    const shown = presented ? ` The server presented SHA256:${presented}.` : '';
+    return new UserError(`No trusted host key for ${config.host}: SFTP_HOST_KEY_SHA256 is not set, and ~/.ssh/known_hosts has no key for this server.${shown} Confirm the fingerprint through your hosting provider, then set SFTP_HOST_KEY_SHA256 to it, or connect once with ssh to record it.`, { cause: error });
   }
   if (error?.level === 'client-authentication' || message.includes('authentication methods failed')) {
     return new UserError('SFTP login failed. Check REMOTE_USER and REMOTE_PASSWORD, or SFTP_PRIVATE_KEY_FILE and SFTP_PASSPHRASE.', { cause: error });
@@ -206,18 +217,30 @@ export class SftpTransport {
   }
 
   async access() {
+    const pinned = this.config.sftpHostKeySha256;
+    const known = this.config.sftpKnownHostKeys ?? [];
+    const trusted = pinned ? [pinned] : known.map(key => key.sha256);
+    let presented;
     const config = {
       host: this.config.host, port: this.config.port, username: this.config.user,
       readyTimeout: this.config.sftpTimeoutMs ?? DEFAULT_SFTP_TIMEOUT_MS,
-      hostVerifier: key => createHash('sha256').update(key).digest('base64').replace(/=+$/u, '') === this.config.sftpHostKeySha256
+      hostVerifier: key => {
+        presented = createHash('sha256').update(key).digest('base64').replace(/=+$/u, '');
+        return trusted.includes(presented);
+      }
     };
+    // A server offers one host key, of the first type both sides support.
+    // Ask for the types known_hosts has, or a server with several keys could
+    // present one the file does not list.
+    const serverHostKey = pinned ? undefined : hostKeyAlgorithms(known);
+    if (serverHostKey) config.algorithms = { serverHostKey };
     if (this.config.password) config.password = this.config.password;
     if (this.config.sftpPrivateKeyFile) {
       config.privateKey = await fs.readFile(this.config.sftpPrivateKeyFile);
       if (this.config.sftpPassphrase) config.passphrase = this.config.sftpPassphrase;
     }
     try { await this.#run('connection', () => this.client.connect(config)); }
-    catch (error) { throw sftpAccessError(error); }
+    catch (error) { throw sftpAccessError(error, this.config, presented); }
   }
   async cd(root) {
     if (await this.#run('root check', () => this.client.exists(root)) !== 'd') throw new UserError('Remote root is not a directory.');

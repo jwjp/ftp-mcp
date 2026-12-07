@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -42,6 +43,18 @@ if (protocol !== 'ftp') {
     assert.equal(result.isError, true, 'invalid server identity must be rejected');
     assert.match(result.content[0].text, protocol === 'sftp' ? /host key does not match SFTP_HOST_KEY_SHA256/ : /certificate could not be verified \(DEPTH_ZERO_SELF_SIGNED_CERT\)/);
   });
+}
+
+// The settings test a user runs in a terminal connects and lists the root.
+{
+  const [command, args] = cli ? [cli, ['--check']] : [process.execPath, [serverFile, '--check']];
+  const env = { ...process.env, REMOTE_PROTOCOL: protocol, REMOTE_HOST: '127.0.0.1', REMOTE_PORT: port, REMOTE_USER: 'fixture', REMOTE_PASSWORD: protocol === 'sftp' ? '' : 'fixture-password', REMOTE_ROOT: '/', LOCAL_ROOT: localRoot, SFTP_PRIVATE_KEY_FILE: key, SFTP_HOST_KEY_SHA256: fingerprint, ...(ca ? { NODE_EXTRA_CA_CERTS: ca } : {}) };
+  // npm's .cmd shim on Windows needs a shell.
+  const output = await new Promise((resolve, reject) => {
+    execFile(command, args, { env, timeout: 30_000, shell: process.platform === 'win32' && Boolean(cli) }, (error, stdout, stderr) => error ? reject(new Error(`--check failed: ${stderr}`)) : resolve(stdout));
+  });
+  assert.match(output, new RegExp(`^Connected to 127[.]0[.]0[.]1:${port} over ${protocol}[.]`));
+  assert.match(output, /Remote root [/]: 3 entries visible to the tools[.]/);
 }
 
 // A wrong password names the settings to check, not just an error code.
