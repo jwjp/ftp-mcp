@@ -85,25 +85,28 @@ export class FtpTransport {
       await this.client.rename(from, to);
       return null;
     }
-    // A direct RNTO preserves the target name on servers that atomically
-    // overwrite an existing file. Never move the old target out of the way
-    // unless the operator explicitly selected the gap-prone backup mode.
-    if (this.config.ftpReplaceMode !== 'backup') {
-      try { await this.client.rename(from, to); }
-      catch (error) {
-        // A numeric code is the server's own reply to RNFR or RNTO, so the
-        // rename did not happen. Refusing to overwrite is the usual reason but
-        // not the only one. Anything else, such as a timeout, leaves the
-        // result unknown.
-        if (typeof error?.code === 'number') {
-          throw new UserError(`The FTP server rejected the rename (${error.code}); ${to} was not replaced. If the server does not allow renaming over an existing file, set REMOTE_FTP_REPLACE_MODE=backup, which leaves a brief interval when the target name is absent.`, { cause: error });
-        }
-        throw new UserError(`Direct FTP replacement could not be confirmed; inspect ${to} before retrying.`, { cause: error });
-      }
+    // Renaming over the target keeps its name present throughout, on servers
+    // that allow it.
+    try {
+      await this.client.rename(from, to);
       return null;
+    } catch (error) {
+      // A numeric code is the server's own reply to RNFR or RNTO, so the
+      // rename did not happen. Anything else, such as a timeout, leaves the
+      // result unknown.
+      if (typeof error?.code !== 'number') {
+        throw new UserError(`FTP replacement could not be confirmed; inspect ${to} before retrying.`, { cause: error });
+      }
+      // 4xx is a temporary condition, such as a busy file or a closing
+      // connection, and the same rename may succeed later.
+      if (error.code < 500) {
+        throw new UserError(`The FTP server rejected the rename (${error.code}); ${to} was not replaced.`, { cause: error });
+      }
     }
-    // FTP RNTO often refuses an existing destination. Keep the original under
-    // a backup name until the staged file takes its place.
+    // The server refused, most often because it does not rename over an
+    // existing file. Moving the original aside first works there, at the cost
+    // of a brief interval without the target name. Keep the original under a
+    // backup name until the staged file takes its place.
     const parent = path.posix.dirname(to);
     const backup = path.posix.join(parent === '.' ? '' : parent, `.mcp-backup-${randomUUID()}.tmp`);
     try { await this.client.rename(to, backup); }

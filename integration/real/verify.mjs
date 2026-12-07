@@ -4,7 +4,8 @@
 //
 // Usage: node verify.mjs <ftp|sftp> <port> <overwrite|refuse>
 //   overwrite: the server renames over an existing file.
-//   refuse:    the server rejects that rename (FTP only).
+//   refuse:    the server rejects that rename (FTP only), so a replacement
+//              moves the original aside first.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -18,10 +19,10 @@ const [protocol, port, scenario] = process.argv.slice(2);
 const modeOf = async file => (await fs.stat(file)).mode & 0o777;
 const read = file => fs.readFile(file, 'utf8');
 
-async function open(replaceMode) {
-  const base = `/home/fixture/${protocol}-${scenario}-${replaceMode}`;
+async function open() {
+  const base = `/home/fixture/${protocol}-${scenario}`;
   const remote = `${base}/site`;
-  const local = `/tmp/local/${protocol}-${scenario}-${replaceMode}`;
+  const local = `/tmp/local/${protocol}-${scenario}`;
   for (const directory of [base, local]) await fs.rm(directory, { recursive: true, force: true });
   await fs.mkdir(remote, { recursive: true });
   await fs.mkdir(local, { recursive: true });
@@ -29,7 +30,7 @@ async function open(replaceMode) {
     REMOTE_PROTOCOL: protocol, REMOTE_HOST: '127.0.0.1', REMOTE_PORT: port,
     REMOTE_USER: 'fixture', REMOTE_PASSWORD: 'fixture-password',
     REMOTE_ROOT: remote, LOCAL_ROOT: local,
-    REMOTE_FTP_REPLACE_MODE: replaceMode, REMOTE_ALLOW_DELETE: 'true',
+    REMOTE_ALLOW_DELETE: 'true',
     SFTP_HOST_KEY_SHA256: process.env.SFTP_HOST_KEY_SHA256
   });
   const workspace = new FtpWorkspace(config);
@@ -48,8 +49,8 @@ async function open(replaceMode) {
   };
 }
 
-async function overwrite(replaceMode) {
-  const { workspace, remote, local, config, own, put, leftovers } = await open(replaceMode);
+async function verify() {
+  const { workspace, remote, local, config, own, put, leftovers } = await open();
   const directories = ['sp ace', '한글', '-dash'];
   await fs.writeFile(`${remote}/target.txt`, 'old');
   await fs.chmod(`${remote}/target.txt`, 0o600);
@@ -59,16 +60,28 @@ async function overwrite(replaceMode) {
   await fs.symlink('/etc', `${remote}/linkdir`);
   own();
 
-  // Over SFTP a staged file is private while it is uploaded and verified.
+  const transport = createTransport(config);
+  await transport.access();
+  await transport.cd(remote);
+  await transport.uploadFrom(Readable.from([Buffer.from('staged')]), 'staged.tmp');
   if (protocol === 'sftp') {
-    const transport = createTransport(config);
-    await transport.access();
-    await transport.cd(remote);
-    await transport.uploadFrom(Readable.from([Buffer.from('staged')]), 'staged.tmp');
+    // Over SFTP a staged file is private while it is uploaded and verified.
     assert.equal(await modeOf(`${remote}/staged.tmp`), 0o600);
-    await transport.remove('staged.tmp');
-    await transport.close();
+  } else {
+    // The server is set up for this scenario: it answers a plain rename over
+    // an existing file as the scenario says.
+    await transport.uploadFrom(Readable.from([Buffer.from('existing')]), 'existing.tmp');
+    const rename = transport.client.rename('staged.tmp', 'existing.tmp');
+    if (scenario === 'refuse') {
+      await assert.rejects(rename, { code: 550 });
+      await transport.remove('existing.tmp');
+    } else {
+      await rename;
+      await fs.rename(`${remote}/existing.tmp`, `${remote}/staged.tmp`);
+    }
   }
+  await transport.remove('staged.tmp');
+  await transport.close();
 
   // A replacement keeps the private file's permission bits.
   await fs.writeFile(`${local}/target.txt`, 'new content');
@@ -119,39 +132,5 @@ async function overwrite(replaceMode) {
   await workspace.close();
 }
 
-async function refuse() {
-  // The default mode reports the refusal and leaves the original in place.
-  const direct = await open('direct');
-  await fs.writeFile(`${direct.remote}/target.txt`, 'old');
-  await fs.chmod(`${direct.remote}/target.txt`, 0o600);
-  direct.own();
-  await fs.writeFile(`${direct.local}/target.txt`, 'new content');
-  await assert.rejects(direct.put('target.txt'), /The FTP server rejected the rename \(550\); target\.txt was not replaced\./);
-  assert.equal(await read(`${direct.remote}/target.txt`), 'old');
-  assert.equal(await modeOf(`${direct.remote}/target.txt`), 0o600);
-  assert.deepEqual(await fs.readdir(direct.remote), ['target.txt']);
-  await direct.workspace.close();
-
-  // The backup mode is the way to replace a file on such a server.
-  const backup = await open('backup');
-  await fs.writeFile(`${backup.remote}/target.txt`, 'old');
-  await fs.chmod(`${backup.remote}/target.txt`, 0o600);
-  backup.own();
-  await fs.writeFile(`${backup.local}/target.txt`, 'new content');
-  const replaced = await backup.put('target.txt');
-  assert.equal(replaced.status, 'uploaded');
-  assert.equal(replaced.warning, undefined);
-  assert.equal(await read(`${backup.remote}/target.txt`), 'new content');
-  assert.equal(await modeOf(`${backup.remote}/target.txt`), 0o600);
-  assert.deepEqual(await fs.readdir(backup.remote), ['target.txt']);
-  await backup.workspace.close();
-}
-
-if (scenario === 'refuse') {
-  await refuse();
-  console.log(`${protocol}: a refused overwrite kept the original, and backup mode replaced it`);
-} else {
-  const modes = protocol === 'sftp' ? ['direct'] : ['direct', 'backup'];
-  for (const replaceMode of modes) await overwrite(replaceMode);
-  console.log(`${protocol} (${modes.join(', ')}): verified permissions, new files, unusual names, symlinks, and deletion`);
-}
+await verify();
+console.log(`${protocol} (${scenario}): verified permissions, replacements, new files, unusual names, symlinks, and deletion`);

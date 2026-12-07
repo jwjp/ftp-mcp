@@ -56,10 +56,6 @@ export function loadConfig(env = process.env) {
 
   const allowDelete = { true: true, false: false, undefined: false }[env.REMOTE_ALLOW_DELETE?.trim().toLowerCase()];
   if (allowDelete === undefined) throw new UserError('REMOTE_ALLOW_DELETE must be true or false.');
-  const ftpReplaceMode = env.REMOTE_FTP_REPLACE_MODE ?? 'direct';
-  if (!['direct', 'backup'].includes(ftpReplaceMode)) {
-    throw new UserError('REMOTE_FTP_REPLACE_MODE must be direct or backup.');
-  }
 
   let sftpPrivateKeyFile = null;
   let sftpHostKeySha256 = null;
@@ -88,7 +84,7 @@ export function loadConfig(env = process.env) {
   return {
     protocol, host, user, password, port,
     secure: protocol === 'ftps' ? true : protocol === 'ftps-implicit' ? 'implicit' : false,
-    remoteRoot: root, localRoot, extra, maxBytes, idleTimeoutMs, allowDelete, ftpReplaceMode,
+    remoteRoot: root, localRoot, extra, maxBytes, idleTimeoutMs, allowDelete,
     sftpPrivateKeyFile, sftpPassphrase: env.SFTP_PASSPHRASE,
     sftpHostKeySha256, sftpTimeoutMs, warnings
   };

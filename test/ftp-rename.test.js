@@ -15,9 +15,9 @@ function rejectingOverwrite(files, { failStage = false } = {}) {
   };
 }
 
-test('FTP replacement works when RNTO refuses an existing target', async () => {
+test('FTP replacement moves the original aside when the server refuses to rename over it', async () => {
   const files = new Map([['target', 'old'], ['stage', 'new']]);
-  const transport = new FtpTransport({ ftpReplaceMode: 'backup' }, rejectingOverwrite(files));
+  const transport = new FtpTransport({}, rejectingOverwrite(files));
   const backup = await transport.rename('stage', 'target', true);
   assert.match(backup, /^\.mcp-backup-/);
   assert.deepEqual([...files], [[backup, 'old'], ['target', 'new']]);
@@ -25,7 +25,7 @@ test('FTP replacement works when RNTO refuses an existing target', async () => {
 
 test('FTP replacement restores the original after a failed stage rename', async () => {
   const files = new Map([['target', 'old'], ['stage', 'new']]);
-  const transport = new FtpTransport({ ftpReplaceMode: 'backup' }, rejectingOverwrite(files, { failStage: true }));
+  const transport = new FtpTransport({}, rejectingOverwrite(files, { failStage: true }));
   await assert.rejects(transport.rename('stage', 'target', true), /stage rename failed/);
   assert.equal(files.get('target'), 'old');
   assert.equal(files.get('stage'), 'new');
@@ -42,7 +42,7 @@ test('FTP replacement preserves the target and backup when the final rename repl
     await rename(from, to);
     if (from === 'stage') throw new Error('reply lost');
   };
-  const transport = new FtpTransport({ ftpReplaceMode: 'backup' }, client);
+  const transport = new FtpTransport({}, client);
   const upload = transport.rename('stage', 'target', true);
   await assert.rejects(upload, error => {
     const backup = [...files.keys()].find(name => name.startsWith('.mcp-backup-'));
@@ -54,7 +54,7 @@ test('FTP replacement preserves the target and backup when the final rename repl
   });
 });
 
-test('direct FTP replacement keeps the target name present', async () => {
+test('FTP replacement keeps the target name present when the server renames over it', async () => {
   const files = new Map([['target', 'old'], ['stage', 'new']]);
   const client = {
     async rename(from, to) {
@@ -68,14 +68,16 @@ test('direct FTP replacement keeps the target name present', async () => {
   assert.deepEqual([...files], [['target', 'new']]);
 });
 
-test('direct FTP replacement refuses a server without overwrite support without moving the target', async () => {
+test('FTP replacement leaves the target alone after a temporary refusal', async () => {
   const files = new Map([['target', 'old'], ['stage', 'new']]);
-  const transport = new FtpTransport({}, rejectingOverwrite(files));
-  await assert.rejects(transport.rename('stage', 'target', true), /The FTP server rejected the rename \(550\); target was not replaced\..*REMOTE_FTP_REPLACE_MODE=backup/);
+  const transport = new FtpTransport({}, {
+    async rename() { throw Object.assign(new Error('450 file busy'), { code: 450 }); }
+  });
+  await assert.rejects(transport.rename('stage', 'target', true), /The FTP server rejected the rename \(450\); target was not replaced\.$/);
   assert.deepEqual([...files], [['target', 'old'], ['stage', 'new']]);
 });
 
-test('direct FTP replacement reports an uncertain result when its reply is lost', async () => {
+test('FTP replacement reports an uncertain result when the reply to the rename is lost', async () => {
   const files = new Map([['target', 'old'], ['stage', 'new']]);
   const transport = new FtpTransport({}, {
     async rename(from, to) {
@@ -84,7 +86,7 @@ test('direct FTP replacement reports an uncertain result when its reply is lost'
       throw new Error('reply lost');
     }
   });
-  await assert.rejects(transport.rename('stage', 'target', true), /Direct FTP replacement could not be confirmed; inspect target before retrying\.$/);
+  await assert.rejects(transport.rename('stage', 'target', true), /FTP replacement could not be confirmed; inspect target before retrying\.$/);
   assert.deepEqual([...files], [['target', 'new']]);
 });
 

@@ -248,8 +248,9 @@ test('FTP backup is kept until final verification and excluded from transfers', 
     const files = new Map([['a.php', Buffer.from('old')]]);
     const fake = fakeClient(files);
     const rename = fake.rename;
-    const transport = new FtpTransport({ ftpReplaceMode: 'backup' }, {
+    const transport = new FtpTransport({}, {
       async rename(from, to) {
+        if (files.has(to)) throw Object.assign(new Error('550 destination exists'), { code: 550 });
         await rename(from, to);
         if (to === 'a.php' && outcome === 'verification failure') files.set(to, Buffer.from('unexpected'));
       }
@@ -282,10 +283,10 @@ test('failed FTP replacement reports recovery paths even if rollback and cleanup
     const files = new Map([['a.php', Buffer.from('old')]]);
     const fake = fakeClient(files);
     const rename = fake.rename;
-    const transport = new FtpTransport({ ftpReplaceMode: 'backup' }, {
+    const transport = new FtpTransport({}, {
       list: fake.list,
       async rename(from, to) {
-        if (to === 'a.php') throw new Error('rename refused');
+        if (to === 'a.php') throw Object.assign(new Error('550 rename refused'), { code: 550 });
         await rename(from, to);
         if (loseBackupMoveReply) throw new Error('backup move reply lost');
       }
@@ -313,9 +314,6 @@ test('configuration requires an existing local root and validates FTP mode', asy
   const env = { FTP_HOST: 'example.com', FTP_USER: 'u', FTP_PASS: 'p', FTP_REMOTE_ROOT: '/project', FTP_LOCAL_ROOT: root };
   assert.equal(loadConfig(env).secure, true);
   assert.equal(loadConfig(env).port, 21);
-  assert.equal(loadConfig(env).ftpReplaceMode, 'direct');
-  assert.equal(loadConfig({ ...env, REMOTE_FTP_REPLACE_MODE: 'backup' }).ftpReplaceMode, 'backup');
-  assert.throws(() => loadConfig({ ...env, REMOTE_FTP_REPLACE_MODE: 'unsafe' }), /REMOTE_FTP_REPLACE_MODE/);
   assert.match(loadConfig(env).warnings.join('\n'), /REMOTE_PROTOCOL is not set; using explicit FTPS/);
   assert.deepEqual(loadConfig({ ...env, FTP_SECURE: 'true' }).warnings, []);
   assert.deepEqual(loadConfig({ ...env, REMOTE_PROTOCOL: 'ftps' }).warnings, []);
