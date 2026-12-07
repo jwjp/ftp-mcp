@@ -181,6 +181,8 @@ Call `remote_compare({"path":"src"})`. It compares one local directory with its 
 
 With `"hash":true`, up to 20 same-size files per page are read on both sides and marked `same` or `differs`. `hashLimited` says some were not checked. Pages and `cursor` work as in `remote_list`. It changes nothing.
 
+With `"recursive":true`, it also descends into directories that exist on both sides and returns only the entries that differ, each named by its path below the start, such as `lib/deep/new.php`. A directory on one side only is reported itself, without its contents. Files of the same size are taken as unchanged unless `"hash":true` is also set, which reads up to 20 of them. One call lists at most 50 directories and returns at most 200 entries, without pages; `truncated` says a limit was reached, and a subdirectory can then be compared on its own.
+
 ### Deleting a remote file
 
 With `REMOTE_ALLOW_DELETE=true`, the server also offers:
