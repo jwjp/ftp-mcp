@@ -4,8 +4,10 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import * as z from 'zod/v4';
 import { loadConfig } from './config.js';
-import { UserError } from './paths.js';
-import { COMPARE_HASH_LIMIT, FtpWorkspace, LIST_LIMIT } from './workspace.js';
+import { failureMessage, UserError } from './paths.js';
+import { COMPARE_HASH_LIMIT, FtpWorkspace, LIST_LIMIT, UPLOAD_BATCH_LIMIT } from './workspace.js';
+
+export { failureMessage };
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const relativeInput = z.string().max(4096);
@@ -60,6 +62,12 @@ const previewOutput = z.object({
   createDirectories: z.array(z.string()),
   uploadToken: z.string().nullable()
 });
+// A batch has one token for all of its files; each file reads as it would alone.
+const batchPreviewOutput = z.object({
+  changed: z.boolean(),
+  uploadToken: z.string().nullable(),
+  files: z.array(previewOutput.omit({ uploadToken: true }))
+});
 const deletePreviewOutput = z.object({
   path: z.string(),
   sha256,
@@ -81,12 +89,10 @@ const uploadOutput = z.object({
   warning: z.string().optional()
 });
 
-// Error codes such as 550 or ECONNREFUSED help the caller without exposing
-// server text, which may echo paths or account details.
-export function failureMessage(error) {
-  const code = typeof error?.code === 'number' || /^[A-Z][A-Z0-9_]{1,31}$/u.test(error?.code ?? '') ? ` (${error.code})` : '';
-  return `Remote operation failed${code}. Check connectivity and server settings.`;
-}
+const batchUploadOutput = z.object({
+  status: z.literal('uploaded'),
+  files: z.array(uploadOutput)
+});
 
 export function redact(text, secrets) {
   return secrets.filter(Boolean).reduce((value, secret) => value.split(secret).join('[redacted]'), String(text));
@@ -96,10 +102,14 @@ function tool(name, workspace, fn) {
   return async args => {
     try { return result(await fn(args)); }
     catch (error) {
+      // stderr is the MCP client's log, not the conversation. A message for
+      // the user may wrap an unexpected error, whose text belongs there too.
+      const unexpected = error instanceof UserError ? error.cause : error;
+      if (unexpected !== undefined && !(unexpected instanceof UserError)) {
+        const { password, sftpPassphrase } = workspace.config ?? {};
+        console.error(`[ftp-workspace-mcp] ${name}: ${redact(unexpected?.message ?? unexpected, [password, sftpPassphrase])}`);
+      }
       if (error instanceof UserError) return { content: [{ type: 'text', text: error.message }], isError: true };
-      // stderr is the MCP client's log, not the conversation.
-      const { password, sftpPassphrase } = workspace.config ?? {};
-      console.error(`[ftp-workspace-mcp] ${name}: ${redact(error?.message ?? error, [password, sftpPassphrase])}`);
       return { content: [{ type: 'text', text: failureMessage(error) }], isError: true };
     }
   };
@@ -107,7 +117,7 @@ function tool(name, workspace, fn) {
 
 export function createServer(workspace) {
   const server = new McpServer({ name: 'ftp-workspace-mcp', version }, {
-    instructions: 'Use relative paths beneath the configured roots. List or download only needed files; remote_compare shows which files in a directory differ. Call remote_preview_upload before remote_upload. '
+    instructions: 'Use relative paths beneath the configured roots. List or download only needed files; remote_compare shows which files in a directory differ. Call remote_preview_upload before remote_upload, or the _batch pair of tools for several files at once. '
       + (workspace.config?.allowDelete
         ? 'Delete a remote file only when the user asked for it: call remote_preview_delete, show the user the path, then call remote_delete. There is no recursive sync or directory deletion.'
         : 'There are no delete or recursive sync tools.')
@@ -142,6 +152,18 @@ export function createServer(workspace) {
     outputSchema: uploadOutput,
     annotations: { readOnlyHint: false, destructiveHint: true }
   }, tool('remote_upload', workspace, ({ path, uploadToken }) => workspace.upload(path, uploadToken)));
+  server.registerTool('remote_preview_upload_batch', {
+    description: `Compare up to ${UPLOAD_BATCH_LIMIT} local files with their remote counterparts and issue one short-lived token for uploading those that differ. Each entry of files reads like a remote_preview_upload result. Lists files explicitly; there is no directory sync.`,
+    inputSchema: z.object({ paths: z.array(relativeInput).min(1).max(UPLOAD_BATCH_LIMIT) }),
+    outputSchema: batchPreviewOutput,
+    annotations: { readOnlyHint: true }
+  }, tool('remote_preview_upload_batch', workspace, ({ paths }) => workspace.previewUploadBatch(paths)));
+  server.registerTool('remote_upload_batch', {
+    description: 'Upload the changed files of one remote_preview_upload_batch, one after another, each checked and verified like remote_upload. Stops at the first file that fails: the error names the files uploaded before it, the reason, and the files not attempted. Uploaded files stay uploaded.',
+    inputSchema: z.object({ uploadToken: z.string().uuid() }),
+    outputSchema: batchUploadOutput,
+    annotations: { readOnlyHint: false, destructiveHint: true }
+  }, tool('remote_upload_batch', workspace, ({ uploadToken }) => workspace.uploadBatch(uploadToken)));
   // Registered only when REMOTE_ALLOW_DELETE=true, so a client never sees
   // the tools unless the user turned deletion on.
   if (workspace.config?.allowDelete) {
