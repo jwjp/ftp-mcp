@@ -132,6 +132,33 @@ A timeout or lost rename reply is an uncertain outcome: inspect the remote targe
 
 Each MCP process keeps one remote connection and runs one tool call on it at a time. A connection unused for `REMOTE_IDLE_TIMEOUT_MS` is closed, and an idle connection is checked (FTP `NOOP`, or an SFTP directory query) before reuse, so one the server has dropped is replaced. A check that gets no answer within 5 seconds, as happens when a firewall drops an idle connection silently, also leads to a new connection. A failed tool call closes its connection, and the next call reconnects. Each MCP process runs one upload or download at a time. Other MCP processes, editors, and remote writers can still change files between the final comparison and rename. FTP and SFTP provide no portable conditional rename based on a content hash; the comparison detects a change present when it runs but cannot prevent an independent writer from being overwritten just before the rename or from changing the file afterwards. Use a deployment window or a server-side lock honored by every writer when lost concurrent edits are unacceptable. A replacement keeps the permission bits of the file it replaces: the server copies them to the temporary file before the rename. SFTP reads and sets them directly. FTP reads them from a Unix-style listing and sets them with `SITE CHMOD`; a server that lists no permissions, such as most Windows servers, is left alone. If the server refuses the change, the upload still completes and its result carries a warning with the previous mode. A new file gets the mode the server gives it, as it would from any other client: `0644` under the common umask of `022`. Over SFTP the temporary file is made private (`0600`) as soon as it is created, so other accounts on the server cannot read it while it is uploaded and verified, and the server's mode is restored right before the rename. A server that refuses to change the mode keeps its own on the temporary file, which other accounts may then be able to read during the upload. Ownership is not preserved. An interruption can leave a temporary or backup file. Use a separate deployment or backup process when interruption cannot be tolerated.
 
+### Letting another account modify uploaded files
+
+A file uploaded over SFTP gets the mode the server's umask allows, usually `0644`, so only the uploading account can change it. If another account, such as the web server's, must modify uploaded files, put both accounts in one group and have the server create group-writable files. This example is for OpenSSH and an account used only for SFTP, here `deploy`, with a web server running as `www-data`:
+
+```sh
+sudo groupadd webshared
+sudo usermod -aG webshared deploy
+sudo usermod -aG webshared www-data
+sudo mkdir /var/www/site/shared
+sudo chown deploy:webshared /var/www/site/shared
+sudo chmod 2775 /var/www/site/shared
+```
+
+Then, at the end of `/etc/ssh/sshd_config`:
+
+```
+Match User deploy
+    ForceCommand internal-sftp -u 0002
+```
+
+Check the file with `sudo sshd -t` and have the SSH service load it. Files uploaded into that directory are then `0664` with group `webshared`, and so are files in the directories an upload creates below it.
+
+- `ForceCommand` takes away the `deploy` account's shell access. If the account also needs a shell, or `sshd_config` already has `Match` blocks, ask the server's administrator first.
+- Group membership applies to new sessions. Reconnect over SFTP, restart the web server, and check that its processes have the new group.
+- Other accounts on the server cannot modify these files but can still read them. To prevent that as well, use `2770` and `-u 0007`.
+- The `2` in `2775` makes new files and directories inherit the group. Files and directories that already exist keep their group and mode, so change those separately and only where needed.
+
 ### Comparing a directory
 
 Call `remote_compare({"path":"src"})`. It compares one local directory with its remote counterpart, one level deep, and gives each entry a status:
