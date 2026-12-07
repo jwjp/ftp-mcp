@@ -2,20 +2,37 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FtpTransport } from '../src/transports.js';
 
+// basic-ftp sends a rename as RNFR and RNTO. The transport sends the two
+// itself when it replaces a file, so give a fake both: RNFR finds the source
+// with has(), if the fake has one, and RNTO goes through its rename().
+function commands(client) {
+  let source;
+  client.protectWhitespace = async name => name;
+  client.send = async command => {
+    const [verb, name] = [command.slice(0, 4), command.slice(5)];
+    if (verb === 'RNFR') {
+      if (client.has && !client.has(name)) throw Object.assign(new Error('550 no such file'), { code: 550 });
+      source = name;
+    } else if (verb === 'RNTO') await client.rename(source, name);
+    else throw new Error(`unexpected command ${command}`);
+  };
+  return client;
+}
+
 function rejectingOverwrite(files, { failStage = false } = {}) {
-  return {
+  return commands({
     async list() { return [...files.keys()].map(name => ({ name })); },
     async rename(from, to) {
       if (!files.has(from)) throw new Error('missing source');
-      if (files.has(to)) throw new Error('destination exists');
+      if (files.has(to)) throw Object.assign(new Error('550 destination exists'), { code: 550 });
       if (failStage && from === 'stage') throw new Error('stage rename failed');
       files.set(to, files.get(from));
       files.delete(from);
     }
-  };
+  });
 }
 
-test('FTP replacement works when RNTO refuses an existing target', async () => {
+test('FTP replacement moves the original aside when the server refuses to rename over it', async () => {
   const files = new Map([['target', 'old'], ['stage', 'new']]);
   const transport = new FtpTransport({}, rejectingOverwrite(files));
   const backup = await transport.rename('stage', 'target', true);
@@ -52,6 +69,56 @@ test('FTP replacement preserves the target and backup when the final rename repl
     assert.equal(files.get(backup), 'old');
     return true;
   });
+});
+
+test('FTP replacement keeps the target name present when the server renames over it', async () => {
+  const files = new Map([['target', 'old'], ['stage', 'new']]);
+  const client = commands({
+    async rename(from, to) {
+      assert.equal(files.get(to), 'old');
+      files.set(to, files.get(from));
+      files.delete(from);
+    }
+  });
+  const transport = new FtpTransport({}, client);
+  assert.equal(await transport.rename('stage', 'target', true), null);
+  assert.deepEqual([...files], [['target', 'new']]);
+});
+
+test('FTP replacement leaves the target alone after a temporary refusal', async () => {
+  const files = new Map([['target', 'old'], ['stage', 'new']]);
+  const transport = new FtpTransport({}, commands({
+    async rename() { throw Object.assign(new Error('450 file busy'), { code: 450 }); }
+  }));
+  await assert.rejects(transport.rename('stage', 'target', true), /The FTP server rejected the rename \(450\); target was not replaced\.$/);
+  assert.deepEqual([...files], [['target', 'old'], ['stage', 'new']]);
+});
+
+test('FTP replacement leaves the target alone when the staged file is refused', async () => {
+  // The refusal is not about the target, so moving it aside would only
+  // leave its name absent for a moment.
+  const files = new Map([['target', 'old']]);
+  const client = rejectingOverwrite(files);
+  client.has = name => files.has(name);
+  const names = [];
+  const rename = client.rename;
+  client.rename = async (from, to) => { names.push([from, to]); await rename(from, to); };
+  await assert.rejects(new FtpTransport({}, client).rename('stage', 'target', true), /The FTP server rejected the rename \(550\); target was not replaced\.$/);
+  assert.deepEqual(names, []);
+  assert.deepEqual([...files], [['target', 'old']]);
+});
+
+test('FTP replacement reports an uncertain result when the reply to the rename is lost', async () => {
+  const files = new Map([['target', 'old'], ['stage', 'new']]);
+  const transport = new FtpTransport({}, commands({
+    async rename(from, to) {
+      files.set(to, files.get(from));
+      files.delete(from);
+      throw new Error('reply lost');
+    }
+  }));
+  await assert.rejects(transport.rename('stage', 'target', true), /FTP replacement could not be confirmed; inspect target before retrying\.$/);
+  assert.deepEqual([...files], [['target', 'new']]);
 });
 
 test('FTPS requires a trusted certificate and sends the DNS hostname as SNI', async () => {

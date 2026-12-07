@@ -15,6 +15,17 @@ const hash = data => createHash('sha256').update(data).digest('hex');
 
 // files maps paths to contents; dirs holds directories with no files yet.
 // modes holds permission bits; a file without an entry has none to report.
+// A replacement sends RNFR and RNTO itself; route them to a fake's rename().
+function renameCommands(client) {
+  let source;
+  client.protectWhitespace = async name => name;
+  client.send = async command => {
+    if (command.startsWith('RNFR ')) source = command.slice(5);
+    else await client.rename(source, command.slice(5));
+  };
+  return client;
+}
+
 function fakeClient(files, dirs = new Set(), modes = new Map()) {
   return {
     async access() {}, async cd() {}, async ping() {}, close() {},
@@ -248,12 +259,13 @@ test('FTP backup is kept until final verification and excluded from transfers', 
     const files = new Map([['a.php', Buffer.from('old')]]);
     const fake = fakeClient(files);
     const rename = fake.rename;
-    const transport = new FtpTransport({}, {
+    const transport = new FtpTransport({}, renameCommands({
       async rename(from, to) {
+        if (files.has(to)) throw Object.assign(new Error('550 destination exists'), { code: 550 });
         await rename(from, to);
         if (to === 'a.php' && outcome === 'verification failure') files.set(to, Buffer.from('unexpected'));
       }
-    });
+    }));
     fake.rename = transport.rename.bind(transport);
     if (outcome === 'cleanup failure') fake.remove = async () => { throw new Error('cleanup failed'); };
     const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
@@ -282,14 +294,14 @@ test('failed FTP replacement reports recovery paths even if rollback and cleanup
     const files = new Map([['a.php', Buffer.from('old')]]);
     const fake = fakeClient(files);
     const rename = fake.rename;
-    const transport = new FtpTransport({}, {
+    const transport = new FtpTransport({}, renameCommands({
       list: fake.list,
       async rename(from, to) {
-        if (to === 'a.php') throw new Error('rename refused');
+        if (to === 'a.php') throw Object.assign(new Error('550 rename refused'), { code: 550 });
         await rename(from, to);
         if (loseBackupMoveReply) throw new Error('backup move reply lost');
       }
-    });
+    }));
     fake.rename = transport.rename.bind(transport);
     fake.remove = async () => { throw new Error('cleanup refused'); };
     const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
@@ -717,8 +729,11 @@ test('an FTP replacement takes permission bits from listings it already read', a
   const ftp = {
     closed: false,
     async access() {}, async cd() {}, close() {},
+    async protectWhitespace(name) { return name; },
     async send(command) {
       commands.push(command);
+      if (command.startsWith('RNFR ')) this.source = command.slice(5);
+      if (command.startsWith('RNTO ')) { files.set(command.slice(5), files.get(this.source)); files.delete(this.source); }
       const [, mode, name] = command.match(/^SITE CHMOD ([0-7]+) (.+)$/u) ?? [];
       if (name) files.get(name).mode = parseInt(mode, 8);
     },
@@ -738,7 +753,6 @@ test('an FTP replacement takes permission bits from listings it already read', a
     },
     async downloadTo(target, name) { target.end(files.get(name).data); await once(target, 'finish'); },
     async uploadFrom(source, name) { files.set(name, { data: Buffer.concat(await source.toArray()), mode: 0o644 }); },
-    async rename(from, to) { files.set(to, files.get(from)); files.delete(from); },
     async remove(name) { files.delete(name); }
   };
   const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024, idleTimeoutMs: 0 }, () => new FtpTransport({}, ftp));
@@ -749,5 +763,5 @@ test('an FTP replacement takes permission bits from listings it already read', a
   assert.deepEqual(files.get('site/config.php'), { data: Buffer.from('new secret'), mode: 0o600 });
   // No LIST beyond the upload's own checks; the mode came from those listings.
   assert.equal(commands.filter(command => command.startsWith('LIST')).length, 5);
-  assert.deepEqual(commands.filter(command => !command.startsWith('LIST')).map(command => command.replace(/\.mcp-upload-[^ ]+$/u, 'stage')), ['SITE CHMOD 600 site/stage']);
+  assert.deepEqual(commands.filter(command => !command.startsWith('LIST')).map(command => command.replace(/\.mcp-upload-[^ ]+$/u, 'stage')), ['SITE CHMOD 600 site/stage', 'RNFR site/stage', 'RNTO site/config.php']);
 });

@@ -13,6 +13,15 @@ import { UserError } from './paths.js';
 // before it is closed and replaced.
 export const PING_TIMEOUT_MS = 5_000;
 
+// An SFTP upload asks for a file anyone may read and write, as other clients
+// do, and the server's umask takes away what its administrator does not
+// allow. The mode the server then reports is the one a new file ends up with.
+// Until the rename the staged file is private, so other accounts on the
+// server cannot read a replacement for a private file while it is uploaded
+// and verified.
+export const SFTP_CREATE_MODE = 0o666;
+export const SFTP_STAGE_MODE = 0o600;
+
 // Node.js TLS verification failures, such as DEPTH_ZERO_SELF_SIGNED_CERT,
 // CERT_HAS_EXPIRED, or ERR_TLS_CERT_ALTNAME_INVALID.
 const TLS_TRUST_ERROR = /CERT|SELF_SIGNED|UNABLE_TO_(GET|VERIFY)/u;
@@ -77,8 +86,33 @@ export class FtpTransport {
       await this.client.rename(from, to);
       return null;
     }
-    // FTP RNTO often refuses an existing destination. Keep the original under
-    // a backup name until the staged file takes its place.
+    // Renaming over the target keeps its name present throughout, on servers
+    // that allow it. The two commands of a rename are sent separately, as
+    // basic-ftp's rename() sends them, to tell which one the server refused.
+    let refusedTarget = false;
+    try {
+      await this.client.send(`RNFR ${await this.client.protectWhitespace(from)}`);
+      refusedTarget = true;
+      await this.client.send(`RNTO ${await this.client.protectWhitespace(to)}`);
+      return null;
+    } catch (error) {
+      // A numeric code is the server's own reply, so the rename did not
+      // happen. Anything else, such as a timeout, leaves the result unknown.
+      if (typeof error?.code !== 'number') {
+        throw new UserError(`FTP replacement could not be confirmed; inspect ${to} before retrying.`, { cause: error });
+      }
+      // Only a permanent refusal of RNTO suggests that the server does not
+      // rename over an existing file. A refused RNFR is about the staged
+      // file, and 4xx is a temporary condition, such as a busy file or a
+      // closing connection. Moving the original aside would not help either.
+      if (!refusedTarget || error.code < 500) {
+        throw new UserError(`The FTP server rejected the rename (${error.code}); ${to} was not replaced.`, { cause: error });
+      }
+    }
+    // The server refused, most often because it does not rename over an
+    // existing file. Moving the original aside first works there, at the cost
+    // of a brief interval without the target name. Keep the original under a
+    // backup name until the staged file takes its place.
     const parent = path.posix.dirname(to);
     const backup = path.posix.join(parent === '.' ? '' : parent, `.mcp-backup-${randomUUID()}.tmp`);
     try { await this.client.rename(to, backup); }
@@ -133,6 +167,8 @@ export class FtpTransport {
 
 export class SftpTransport {
   #timeoutError = null;
+  // The last staged upload and the mode the server first gave its file.
+  #created = null;
 
   constructor(config, client = new SftpClient('ftp-workspace-mcp', { error() {}, end() {}, close() {} })) {
     this.config = config;
@@ -218,17 +254,43 @@ export class SftpTransport {
       counted?.destroy();
     }
   }
+  #request(method, ...args) {
+    return new Promise((resolve, reject) => {
+      this.client.sftp[method](...args, (error, value) => error ? reject(error) : resolve(value));
+    });
+  }
+  // The mode the server gave a file just created, which is then made
+  // private. A server without the requests for an open file is asked by
+  // path. Null if the server does not report the mode or refuses the change,
+  // as one without Unix permissions does: the file then keeps the server's
+  // mode, and replacing a private file ends with a warning about it.
+  async #makePrivate(handle, target) {
+    try {
+      const { mode } = await this.#request('fstat', handle).catch(() => this.#request('stat', target));
+      if (!Number.isInteger(mode)) return null;
+      await this.#request('fchmod', handle, SFTP_STAGE_MODE).catch(() => this.#request('chmod', target, SFTP_STAGE_MODE));
+      return mode & 0o777;
+    } catch { return null; }
+  }
+  // The mode for a new file uploaded as `relative`, or null to leave it.
+  newFileMode(relative) { return this.#created?.relative === relative ? this.#created.mode : null; }
   async uploadFrom(source, relative) {
     let counted;
+    const target = this.remote(relative);
     try {
-      await this.#run('upload', progress => {
+      await this.#run('upload', async progress => {
+        // ssh2's own write stream would set the mode to exactly what it asked
+        // for, past the umask, so the file is opened here and handed over.
+        // The name is new, and an exclusive open refuses one that exists.
+        const handle = await this.#request('open', target, 'wx', SFTP_CREATE_MODE);
+        this.#created = { relative, mode: await this.#makePrivate(handle, target) };
         counted = Readable.from((async function* () {
           for await (const chunk of source) {
             progress();
             yield chunk;
           }
         })(), { objectMode: false });
-        return this.client.put(counted, this.remote(relative));
+        return this.client.put(counted, target, { writeStreamOptions: { handle } });
       });
     } catch (error) {
       throw source.errored ?? error;

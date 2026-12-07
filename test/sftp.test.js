@@ -100,7 +100,12 @@ test('SFTP transfers time out on inactivity, not on total duration', async t => 
       for (const chunk of pacedChunks()) target.write(chunk);
       target.end();
     },
-    async put(source, remote) { stored.set(remote, Buffer.concat(await source.toArray())); }
+    sftp: rawFiles(),
+    async put(source, remote, options) {
+      // The file is already open, so ssh2 does not set a mode of its own.
+      assert.deepEqual(Object.keys(options.writeStreamOptions), ['handle']);
+      stored.set(remote, Buffer.concat(await source.toArray()));
+    }
   });
   await transport.cd('/project');
   // Each transfer advances 150 ms with progress every 25 ms.
@@ -113,7 +118,7 @@ test('SFTP transfers time out on inactivity, not on total duration', async t => 
 
   for (const stalled of [
     { get() { return new Promise(() => {}); } },
-    { put() { return new Promise(() => {}); } }
+    { sftp: rawFiles(), put() { return new Promise(() => {}); } }
   ]) {
     let closed = 0;
     const stuck = new SftpTransport({ sftpTimeoutMs: 60 }, {
@@ -146,6 +151,27 @@ test('SFTP download reports the sink error, such as the byte limit', async () =>
   await assert.rejects(transport.downloadTo(limited, 'big.bin'), error => error instanceof UserError && /REMOTE_MAX_FILE_BYTES/.test(error.message));
 });
 
+// The raw SFTP requests an upload makes before it hands the open file to
+// put(). A new file gets what it asked for, less the server's umask.
+function rawFiles(modes = new Map(), umask = 0o022) {
+  const paths = new Map();
+  return {
+    opened: [],
+    path: handle => paths.get(handle),
+    open(remote, flags, mode, callback) {
+      const handle = Buffer.from(remote);
+      paths.set(handle, remote);
+      this.opened.push([flags, mode]);
+      modes.set(remote, mode & ~umask);
+      callback(null, handle);
+    },
+    fstat(handle, callback) { callback(null, { mode: 0o100000 | modes.get(paths.get(handle)) }); },
+    fchmod(handle, mode, callback) { modes.set(paths.get(handle), mode); callback(); },
+    stat(remote, callback) { callback(null, { mode: 0o100000 | modes.get(remote) }); },
+    chmod(remote, mode, callback) { modes.set(remote, mode); callback(); }
+  };
+}
+
 test('SFTP transport verifies host key and supports single-file workflow', async t => {
   const local = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-sftp-'));
   t.after(() => fs.rm(local, { recursive: true, force: true }));
@@ -170,7 +196,11 @@ test('SFTP transport verifies host key and supports single-file workflow', async
       return dir === '/project' ? [...names.values(), { name: 'link', type: 'l', size: 0 }] : [...names.values()];
     },
     async get(remote, target) { target.end(files.get(remote)); await once(target, 'finish'); },
-    async put(source, remote) { files.set(remote, Buffer.concat(await source.toArray())); },
+    get sftp() { return raw; },
+    async put(source, remote, options) {
+      assert.equal(raw.path(options.writeStreamOptions.handle), remote);
+      files.set(remote, Buffer.concat(await source.toArray()));
+    },
     async posixRename(from, to) { files.set(to, files.get(from)); files.delete(from); modes.set(to, modes.get(from)); },
     async rename(from, to) { files.set(to, files.get(from)); files.delete(from); modes.set(to, modes.get(from)); },
     async delete(remote) { files.delete(remote); },
@@ -180,6 +210,8 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   };
   const modes = new Map([['/project/src/a.php', 0o600]]);
   const chmods = [];
+  // The server's umask is 002, so it creates files group-writable.
+  const raw = rawFiles(modes, 0o002);
   const config = { protocol: 'sftp', host: 'example.com', port: 22, user: 'u', password: 'p', remoteRoot: '/project', localRoot: local, extra: [], maxBytes: 1024, sftpHostKeySha256: fingerprint };
   const workspace = new FtpWorkspace(config, () => new SftpTransport(config, fake));
   assert.deepEqual((await workspace.list()).entries.map(item => item.name), ['src']);
@@ -197,10 +229,39 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   assert.ok(preview.uploadToken);
   assert.equal((await workspace.upload('src/a.php', preview.uploadToken)).status, 'uploaded');
   assert.equal(files.get('/project/src/a.php').toString(), 'new');
-  // Each staged replacement got the private file's permissions, including
-  // the first one that the server could not rename into place.
-  assert.deepEqual(chmods, [['/project/src/stage', 0o600], ['/project/src/stage', 0o600]]);
+  // The staged file is created private, so the private target's permissions
+  // need no change, and no other account could read the staged content.
+  assert.deepEqual(chmods, []);
   assert.equal(modes.get('/project/src/a.php'), 0o600);
+  // A new file gets the mode the server's umask first gave it.
+  await fs.writeFile(path.join(local, 'src', 'b.php'), 'fresh');
+  const fresh = await workspace.previewUpload('src/b.php');
+  const created = await workspace.upload('src/b.php', fresh.uploadToken);
+  assert.equal(created.warning, undefined);
+  assert.deepEqual(chmods, [['/project/src/stage', 0o664]]);
+  assert.equal(modes.get('/project/src/b.php'), 0o664);
+  assert.deepEqual(raw.opened.at(-1), ['wx', 0o666]);
+  // A replacement of a public file gets that file's permissions back.
+  await fs.writeFile(path.join(local, 'src', 'b.php'), 'fresh again');
+  const again = await workspace.previewUpload('src/b.php');
+  await workspace.upload('src/b.php', again.uploadToken);
+  assert.deepEqual(chmods.at(-1), ['/project/src/stage', 0o664]);
+  assert.equal(modes.get('/project/src/b.php'), 0o664);
+  // A server that refuses the change leaves the new file private and says so.
+  fake.chmod = async () => { throw new Error('permission denied'); };
+  await fs.writeFile(path.join(local, 'src', 'c.php'), 'private by refusal');
+  const refused = await workspace.previewUpload('src/c.php');
+  const kept = await workspace.upload('src/c.php', refused.uploadToken);
+  assert.equal(kept.status, 'uploaded');
+  assert.match(kept.warning, /refused to set the new file's permissions \(664\); check src\/c\.php/);
+  assert.equal(modes.get('/project/src/c.php'), 0o600);
+  // A server that cannot make the open file private keeps its own mode for
+  // it, which is also where a new file should end up.
+  raw.fchmod = raw.chmod = (_file, _mode, callback) => callback(new Error('unsupported'));
+  await fs.writeFile(path.join(local, 'src', 'd.php'), 'never private');
+  const open = await workspace.previewUpload('src/d.php');
+  assert.equal((await workspace.upload('src/d.php', open.uploadToken)).warning, undefined);
+  assert.equal(modes.get('/project/src/d.php'), 0o664);
 });
 
 test('SFTP transport reads a private key file without exposing it in results', async t => {
