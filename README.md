@@ -43,7 +43,7 @@ Set the following variables in the environment that launches the MCP server. Kee
 | `REMOTE_ROOT` | Absolute remote project directory, for example `/site` |
 | `LOCAL_ROOT` | Existing absolute local project directory |
 | `REMOTE_PORT` | Optional; defaults to 21 for FTP/explicit FTPS, 22 for SFTP, 990 for implicit FTPS |
-| `SFTP_HOST_KEY_SHA256` | Required for SFTP; trusted SSH host key fingerprint in `SHA256:...` format |
+| `SFTP_HOST_KEY_SHA256` | Optional for SFTP; trusted SSH host key fingerprint in `SHA256:...` format. Without it, the keys recorded for the server in your `~/.ssh/known_hosts` are trusted |
 | `SFTP_PRIVATE_KEY_FILE` | Optional SFTP private key file path outside `LOCAL_ROOT`; use instead of a password |
 | `SFTP_PASSPHRASE` | Optional passphrase for an encrypted SFTP private key |
 | `SFTP_TIMEOUT_MS` | Optional SFTP timeout in milliseconds (default 30000) for connecting, for each remote request, and for a download or upload that makes no progress |
@@ -52,7 +52,7 @@ Set the following variables in the environment that launches the MCP server. Kee
 | `REMOTE_IDLE_TIMEOUT_MS` | Optional; how long an unused remote connection stays open for reuse, in milliseconds (default 30000; `0` connects for every tool call) |
 | `REMOTE_ALLOW_DELETE` | Optional; `true` adds the single-file delete tools (default `false`) |
 
-SFTP is SSH File Transfer Protocol, not FTP over TLS. For SFTP, get the SSH host key fingerprint from your hosting provider or another trusted channel before connecting. The server rejects a mismatched host key. FTP sends credentials in plaintext; use SFTP or FTPS if available. The server prints a warning to stderr when it starts with plain FTP. FTPS certificate verification remains enabled.
+SFTP is SSH File Transfer Protocol, not FTP over TLS. For SFTP, the server's host key must be one you already trust. If you have connected to the server with `ssh` before, its key is in your `~/.ssh/known_hosts` and nothing needs to be set. Otherwise get the SSH host key fingerprint from your hosting provider or another trusted channel and set `SFTP_HOST_KEY_SHA256`, which then is the only key trusted. With neither, the connection is refused and the error shows the fingerprint the server presented, to compare with the trusted one. The server rejects a mismatched host key. Host certificates (`@cert-authority`) and the system-wide `ssh_known_hosts` are not read. FTP sends credentials in plaintext; use SFTP or FTPS if available. The server prints a warning to stderr when it starts with plain FTP. FTPS certificate verification remains enabled.
 
 The former `FTP_*` variables still work for existing FTP/FTPS configurations. A missing `REMOTE_PROTOCOL` follows the old `FTP_SECURE` setting (`true` → `ftps`, `false` → `ftp`, `implicit` → `ftps-implicit`). If neither is set, the server uses `ftps` and prints a warning to stderr at startup. New configurations should use the `REMOTE_*` names and explicitly set the protocol.
 
@@ -132,6 +132,33 @@ A timeout or lost rename reply is an uncertain outcome: inspect the remote targe
 
 Each MCP process keeps one remote connection and runs one tool call on it at a time. A connection unused for `REMOTE_IDLE_TIMEOUT_MS` is closed, and an idle connection is checked (FTP `NOOP`, or an SFTP directory query) before reuse, so one the server has dropped is replaced. A check that gets no answer within 5 seconds, as happens when a firewall drops an idle connection silently, also leads to a new connection. A failed tool call closes its connection, and the next call reconnects. Each MCP process runs one upload or download at a time. Other MCP processes, editors, and remote writers can still change files between the final comparison and rename. FTP and SFTP provide no portable conditional rename based on a content hash; the comparison detects a change present when it runs but cannot prevent an independent writer from being overwritten just before the rename or from changing the file afterwards. Use a deployment window or a server-side lock honored by every writer when lost concurrent edits are unacceptable. A replacement keeps the permission bits of the file it replaces: the server copies them to the temporary file before the rename. SFTP reads and sets them directly. FTP reads them from a Unix-style listing and sets them with `SITE CHMOD`; a server that lists no permissions, such as most Windows servers, is left alone. If the server refuses the change, the upload still completes and its result carries a warning with the previous mode. A new file gets the mode the server gives it, as it would from any other client: `0644` under the common umask of `022`. Over SFTP the temporary file is made private (`0600`) as soon as it is created, so other accounts on the server cannot read it while it is uploaded and verified, and the server's mode is restored right before the rename. A server that refuses to change the mode keeps its own on the temporary file, which other accounts may then be able to read during the upload. Ownership is not preserved. An interruption can leave a temporary or backup file. Use a separate deployment or backup process when interruption cannot be tolerated.
 
+### Letting another account modify uploaded files
+
+A file uploaded over SFTP gets the mode the server's umask allows, usually `0644`, so only the uploading account can change it. If another account, such as the web server's, must modify uploaded files, put both accounts in one group and have the server create group-writable files. This example is for OpenSSH and an account used only for SFTP, here `deploy`, with a web server running as `www-data`:
+
+```sh
+sudo groupadd webshared
+sudo usermod -aG webshared deploy
+sudo usermod -aG webshared www-data
+sudo mkdir /var/www/site/shared
+sudo chown deploy:webshared /var/www/site/shared
+sudo chmod 2775 /var/www/site/shared
+```
+
+Then, at the end of `/etc/ssh/sshd_config`:
+
+```
+Match User deploy
+    ForceCommand internal-sftp -u 0002
+```
+
+Check the file with `sudo sshd -t` and have the SSH service load it. Files uploaded into that directory are then `0664` with group `webshared`, and so are files in the directories an upload creates below it.
+
+- `ForceCommand` takes away the `deploy` account's shell access. If the account also needs a shell, or `sshd_config` already has `Match` blocks, ask the server's administrator first.
+- Group membership applies to new sessions. Reconnect over SFTP, restart the web server, and check that its processes have the new group.
+- Other accounts on the server cannot modify these files but can still read them. To prevent that as well, use `2770` and `-u 0007`.
+- The `2` in `2775` makes new files and directories inherit the group. Files and directories that already exist keep their group and mode, so change those separately and only where needed.
+
 ### Comparing a directory
 
 Call `remote_compare({"path":"src"})`. It compares one local directory with its remote counterpart, one level deep, and gives each entry a status:
@@ -160,7 +187,7 @@ Only regular files within `REMOTE_MAX_FILE_BYTES` can be deleted. Directories, s
 - An SFTP connection or request that exceeds `SFTP_TIMEOUT_MS`, or a transfer that moves no data for that long, closes its connection. A large file that keeps transferring is not cut off. If a rename times out, inspect the remote target before retrying because the server may have completed the rename.
 - A server may reject names this server accepts. ProFTPD as packaged by Debian, for example, refuses any command whose path has `*` in a directory name (`DenyFilter \*.*/`), so such an upload fails with `ECONNRESET` and changes nothing.
 - Remote symlink detection depends on the server listing and cannot prevent a server-side path change between validation and transfer.
-- The MCP tools exclude their reserved temporary and backup names. Configure access to these files separately if the remote directory is served over HTTP.
+- The MCP tools exclude their reserved temporary and backup names. `remote_list` still names the ones it finds in a directory as `leftovers`: a `.mcp-upload-*.tmp` file is a partial copy, and a `.mcp-backup-*.tmp` file is the previous version of a file whose replacement did not finish. Unless an upload is running, they are left from an interrupted one; rename a backup back or remove the files with another client. Configure access to these files separately if the remote directory is served over HTTP.
 - On Unix-like systems, new downloads are created with owner-only permissions, and replacing an existing file preserves its read, write, and execute permission bits.
 - Unexpected transport errors return only an error code to the MCP client, such as `550` or `ECONNREFUSED`. The full message goes to stderr, the client's server log, with the configured password and passphrase redacted.
 - No remote credentials or project files are stored in this repository. Previews stream file contents to compute hashes. Downloads stream to a temporary file beside the local target before renaming it. Uploads stream to a temporary file beside the remote target and may briefly create a backup on FTP replacement. Cleanup is attempted after failure, but a connection loss can prevent it.
