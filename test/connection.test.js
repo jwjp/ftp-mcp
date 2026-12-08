@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { FileType } from 'basic-ftp';
 import { loadConfig } from '../src/config.js';
+import { UserError } from '../src/paths.js';
 import { FtpTransport, PING_TIMEOUT_MS, SftpTransport } from '../src/transports.js';
 import { FtpWorkspace } from '../src/workspace.js';
 
@@ -79,6 +81,41 @@ test('a failed operation discards its connection', async t => {
   assert.equal(stats.closes, 1);
   stats.failList = false;
   await workspace.list();
+  assert.equal(stats.connects, 2);
+});
+
+test('an operation refused between requests keeps its connection', async t => {
+  const stats = {};
+  const workspace = await workspaceFor(t, stats);
+  await assert.rejects(workspace.download('missing.txt'), /Remote file does not exist/);
+  await assert.rejects(workspace.list('nowhere'), /Remote directory does not exist/);
+  // The documented way to replace a local copy: the first call is refused
+  // with the local hash, and the second call supplies it.
+  await fs.writeFile(path.join(workspace.config.localRoot, 'a.txt'), 'edited');
+  const refused = await workspace.download('a.txt').catch(error => error);
+  assert.match(refused.message, /Local file differs/);
+  const expected = refused.message.match(/[a-f0-9]{64}/u)[0];
+  assert.equal((await workspace.download('a.txt', expected)).status, 'downloaded');
+  assert.equal(stats.connects, 1);
+  assert.equal(stats.closes, 0);
+  assert.equal(stats.pings, 3, 'the kept connection is still checked before each reuse');
+});
+
+test('a request that fails part-way discards its connection, also with a message for the user', async t => {
+  const stats = {};
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-conn-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 16 }, () => {
+    const client = tracked(new Map(), stats);
+    // The listing understates the size, so the limit is met during the transfer.
+    client.list = async () => [{ name: 'big.txt', type: FileType.File, size: 1 }];
+    client.downloadTo = async target => { target.end(Buffer.alloc(64)); await once(target, 'finish'); };
+    return client;
+  });
+  t.after(() => workspace.close());
+  await assert.rejects(workspace.download('big.txt'), error => error instanceof UserError && /exceeds REMOTE_MAX_FILE_BYTES/.test(error.message));
+  assert.equal(stats.closes, 1);
+  await assert.rejects(workspace.download('missing.txt'), /Remote file does not exist/);
   assert.equal(stats.connects, 2);
 });
 

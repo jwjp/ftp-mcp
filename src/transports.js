@@ -157,15 +157,10 @@ export class FtpTransport {
   // empty directory is removed.
   async mkdir(relative) { await this.client.send(`MKD ${relative}`); }
   async rmdir(relative) { await this.client.removeEmptyDir(relative); }
-  // Permission bits from a Unix-style listing, or null when the server does
-  // not report them (as Windows FTP servers do not).
-  async mode(relative) {
-    const parent = path.posix.dirname(relative);
-    const name = path.posix.basename(relative);
-    return this.modeFromListing((await this.client.list(parent)).find(entry => entry.name === name));
-  }
-  // The listing is the only source of FTP permissions, so an entry without
-  // them means there are none to keep.
+  // Permission bits from a Unix-style listing entry, or null when the server
+  // does not report them (as Windows FTP servers do not). The listing is the
+  // only source of FTP permissions, so an entry without them means there are
+  // none to keep, and asking again would get the same answer.
   modeFromListing(entry) {
     const permissions = entry?.permissions;
     if (!permissions) return null;

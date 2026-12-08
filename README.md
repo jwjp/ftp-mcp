@@ -32,7 +32,7 @@ npm ci
 
 The MCP examples below use the GitHub checkout. After a global npm install, set the MCP command to `ftp-workspace-mcp` and omit the script path and `node` argument.
 
-Set the following variables in the environment that launches the MCP server. Keep passwords, private keys, and passphrases out of the project, chat, Git, `CLAUDE.md`, and shared MCP configuration. `.env.example` is a reference only; this server does not load `.env` files. An empty or whitespace-only value counts as unset, so an unresolved `${NAME}` reference falls back to the former `FTP_*` name or the default instead of overriding it.
+Set the following variables in the environment that launches the MCP server. Keep passwords, private keys, and passphrases out of the project, chat, Git, `CLAUDE.md`, and shared MCP configuration. This server does not load `.env` files. An empty or whitespace-only value counts as unset, so an unresolved `${NAME}` reference falls back to the former `FTP_*` name or the default instead of overriding it.
 
 | Variable | Meaning |
 | --- | --- |
@@ -134,15 +134,52 @@ For several files, `remote_preview_upload_batch({"paths":["src/a.php","src/b.php
 
 Each tool declares an output schema and returns its result as `structuredContent`, with the same JSON in a text block for clients that read only text. A listed `size` is `null` when the server's listing gives none.
 
-Upload tokens are single-use and held only in the MCP process. Restarting it requires a fresh preview. Uploads first create the directories the preview listed, one at a time, outermost first. If the upload then fails before the file is renamed into place, the server removes those directories again, innermost first. It removes only empty directories, so files another writer added are kept, and it reports any directory it could not remove. Uploads then check the remote listing against the preview, so a file that appeared, disappeared, or changed size stops the upload before any bytes are sent. They then write a temporary remote file, verify it by SHA-256, compare the remote target with the preview by SHA-256 again, and rename the temporary file into place. After the rename, the listing must show a file of the uploaded size.
+### Comparing a directory
+
+Call `remote_compare({"path":"src"})`. It compares one local directory with its remote counterpart, one level deep, and gives each entry a status:
+
+- `localOnly` or `remoteOnly`
+- `typeDiffers`: a file on one side, a directory on the other
+- `both`: a directory on both sides
+- `sizeDiffers`, or `sizeUnknown` when the listing gives no size
+- `sameSize`
+
+With `"hash":true`, up to 20 same-size files per page are read on both sides and marked `same` or `differs`. `hashLimited` says some were not checked. Pages and `cursor` work as in `remote_list`. It changes nothing.
+
+With `"recursive":true`, it also descends into directories that exist on both sides and returns only the entries that differ, each named by its path below the start, such as `lib/deep/new.php`. A directory on one side only is reported itself, without its contents. Files of the same size are taken as unchanged unless `"hash":true` is also set. One call lists at most 50 directories, returns at most 200 entries, and with `"hash":true` reads at most 20 same-size files. When it reaches one of these limits, `truncated` is `true` and `nextCursor` is the path it stopped in front of: pass it as `cursor` with the same `path`, `hash`, and `recursive` to continue from there. A call that found no difference before its limit still returns a cursor, so repeat until `truncated` is `false`. The 50 include one listing for each part of `path`, to find the start, and the directories on the way to a cursor, which a resumed call lists again. Only when `path` and the cursor together are about 50 levels deep does a call list more: that way and one directory at its end. Each call reads the directories as they are then, so a change made between two calls in a part already compared is not reported.
+
+### Deleting a remote file
+
+With `REMOTE_ALLOW_DELETE=true`, the server also offers:
+
+1. `remote_preview_delete({"path":"src/old.php"})` hashes the remote file and returns a `deleteToken`. It deletes nothing.
+2. `remote_delete({"path":"src/old.php","deleteToken":"..."})` within ten minutes. The file is read again, and it is deleted only if its SHA-256 still matches the preview. The listing must then no longer show it.
+
+Only regular files within `REMOTE_MAX_FILE_BYTES` can be deleted. Directories, symlinks, and excluded paths cannot. Tokens are single-use, and the local copy is never touched. The server's instructions tell the agent to delete only when the user asked for it, but an agent can still call the tools on its own. Turn deletion on only for projects where a lost remote file can be restored, and leave it off otherwise. Another writer can change the file between the final check and the deletion.
+
+## How an upload works
+
+Upload tokens are single-use and held only in the MCP process. Restarting it requires a fresh preview.
+
+Uploads first create the directories the preview listed, one at a time, outermost first. If the upload then fails before the file is renamed into place, the server removes those directories again, innermost first. It removes only empty directories, so files another writer added are kept, and it reports any directory it could not remove. Uploads then check the remote listing against the preview, so a file that appeared, disappeared, or changed size stops the upload before any bytes are sent. They then write a temporary remote file, verify it by SHA-256, compare the remote target with the preview by SHA-256 again, and rename the temporary file into place. After the rename, the listing must show a file of the uploaded size.
+
+A timeout or lost rename reply is an uncertain outcome: inspect the remote target and any reported temporary or backup file before retrying. An interruption can leave a temporary or backup file. Use a separate deployment or backup process when interruption cannot be tolerated.
+
+### Replacing an existing file
 
 For FTP/FTPS replacement, the server is first asked to rename the temporary file over the existing target, which keeps the target name present throughout on servers that allow it. If the server refuses with a permanent error such as `550`, the old file is moved to a backup name and the temporary file takes its place, which leaves a brief interval when the target name is absent. If that final rename fails, the server checks whether the target is absent before attempting to restore the backup. If it cannot confirm the result, it reports the target and backup paths for inspection. The server keeps the backup until it verifies the final file and reports the backup location if verification or cleanup fails. For SFTP replacement, the server must support the `posix-rename@openssh.com` extension.
 
-A timeout or lost rename reply is an uncertain outcome: inspect the remote target and any reported temporary or backup file before retrying.
+### Connections and other writers
 
-Each MCP process keeps one remote connection and runs one tool call on it at a time. A connection unused for `REMOTE_IDLE_TIMEOUT_MS` is closed, and an idle connection is checked (FTP `NOOP`, or an SFTP directory query) before reuse, so one the server has dropped is replaced. A check that gets no answer within 5 seconds, as happens when a firewall drops an idle connection silently, also leads to a new connection. A failed tool call closes its connection, and the next call reconnects. Each MCP process runs one upload or download at a time. Other MCP processes, editors, and remote writers can still change files between the final comparison and rename. FTP and SFTP provide no portable conditional rename based on a content hash; the comparison detects a change present when it runs but cannot prevent an independent writer from being overwritten just before the rename or from changing the file afterwards. Use a deployment window or a server-side lock honored by every writer when lost concurrent edits are unacceptable. A replacement keeps the permission bits of the file it replaces: the server copies them to the temporary file before the rename. SFTP reads and sets them directly. FTP reads them from a Unix-style listing and sets them with `SITE CHMOD`; a server that lists no permissions, such as most Windows servers, is left alone. If the server refuses the change, the upload still completes and its result carries a warning with the previous mode. A new file gets the mode the server gives it, as it would from any other client: `0644` under the common umask of `022`. Over SFTP the temporary file is made private (`0600`) as soon as it is created, so other accounts on the server cannot read it while it is uploaded and verified, and the server's mode is restored right before the rename. A server that refuses to change the mode keeps its own on the temporary file, which other accounts may then be able to read during the upload. Ownership is not preserved. An interruption can leave a temporary or backup file. Use a separate deployment or backup process when interruption cannot be tolerated.
+Each MCP process keeps one remote connection and runs one tool call on it at a time. A connection unused for `REMOTE_IDLE_TIMEOUT_MS` is closed, and an idle connection is checked (FTP `NOOP`, or an SFTP directory query) before reuse, so one the server has dropped is replaced. A check that gets no answer within 5 seconds, as happens when a firewall drops an idle connection silently, also leads to a new connection. A tool call that fails during a remote request closes its connection, and the next call reconnects. A call that is refused between requests, as when the remote file does not exist or the local copy differs, keeps it.
 
-### Letting another account modify uploaded files
+Each MCP process runs one upload or download at a time. Other MCP processes, editors, and remote writers can still change files between the final comparison and rename. FTP and SFTP provide no portable conditional rename based on a content hash; the comparison detects a change present when it runs but cannot prevent an independent writer from being overwritten just before the rename or from changing the file afterwards. Use a deployment window or a server-side lock honored by every writer when lost concurrent edits are unacceptable.
+
+### Permissions
+
+A replacement keeps the permission bits of the file it replaces: the server copies them to the temporary file before the rename. SFTP reads and sets them directly. FTP reads them from a Unix-style listing and sets them with `SITE CHMOD`; a server that lists no permissions, such as most Windows servers, is left alone. If the server refuses the change, the upload still completes and its result carries a warning with the previous mode. A new file gets the mode the server gives it, as it would from any other client: `0644` under the common umask of `022`. Over SFTP the temporary file is made private (`0600`) as soon as it is created, so other accounts on the server cannot read it while it is uploaded and verified, and the server's mode is restored right before the rename. A server that refuses to change the mode keeps its own on the temporary file, which other accounts may then be able to read during the upload. Ownership is not preserved.
+
+#### Letting another account modify uploaded files
 
 A file uploaded over SFTP gets the mode the server's umask allows, usually `0644`, so only the uploading account can change it. If another account, such as the web server's, must modify uploaded files, put both accounts in one group and have the server create group-writable files. This example is for OpenSSH and an account used only for SFTP, here `deploy`, with a web server running as `www-data`:
 
@@ -168,29 +205,6 @@ Check the file with `sudo sshd -t` and have the SSH service load it. Files uploa
 - Group membership applies to new sessions. Reconnect over SFTP, restart the web server, and check that its processes have the new group.
 - Other accounts on the server cannot modify these files but can still read them. To prevent that as well, use `2770` and `-u 0007`.
 - The `2` in `2775` makes new files and directories inherit the group. Files and directories that already exist keep their group and mode, so change those separately and only where needed.
-
-### Comparing a directory
-
-Call `remote_compare({"path":"src"})`. It compares one local directory with its remote counterpart, one level deep, and gives each entry a status:
-
-- `localOnly` or `remoteOnly`
-- `typeDiffers`: a file on one side, a directory on the other
-- `both`: a directory on both sides
-- `sizeDiffers`, or `sizeUnknown` when the listing gives no size
-- `sameSize`
-
-With `"hash":true`, up to 20 same-size files per page are read on both sides and marked `same` or `differs`. `hashLimited` says some were not checked. Pages and `cursor` work as in `remote_list`. It changes nothing.
-
-With `"recursive":true`, it also descends into directories that exist on both sides and returns only the entries that differ, each named by its path below the start, such as `lib/deep/new.php`. A directory on one side only is reported itself, without its contents. Files of the same size are taken as unchanged unless `"hash":true` is also set, which reads up to 20 of them. One call lists at most 50 directories and returns at most 200 entries, without pages; `truncated` says a limit was reached, and a subdirectory can then be compared on its own.
-
-### Deleting a remote file
-
-With `REMOTE_ALLOW_DELETE=true`, the server also offers:
-
-1. `remote_preview_delete({"path":"src/old.php"})` hashes the remote file and returns a `deleteToken`. It deletes nothing.
-2. `remote_delete({"path":"src/old.php","deleteToken":"..."})` within ten minutes. The file is read again, and it is deleted only if its SHA-256 still matches the preview. The listing must then no longer show it.
-
-Only regular files within `REMOTE_MAX_FILE_BYTES` can be deleted. Directories, symlinks, and excluded paths cannot. Tokens are single-use, and the local copy is never touched. The server's instructions tell the agent to delete only when the user asked for it, but an agent can still call the tools on its own. Turn deletion on only for projects where a lost remote file can be restored, and leave it off otherwise. Another writer can change the file between the final check and the deletion.
 
 ## Boundaries
 
