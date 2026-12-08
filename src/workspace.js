@@ -20,6 +20,8 @@ export const COMPARE_TREE_DIRECTORIES = 50;
 // Files one remote_preview_upload_batch may name. Each is read in full on
 // both sides, so the limit bounds how long one call can take.
 export const UPLOAD_BATCH_LIMIT = 20;
+// Local files whose sizes a compare asks for at the same time.
+const LOCAL_STAT_GROUP = 64;
 
 // Closing a connection cannot undo a completed transfer. Do not turn a
 // successful upload into a failure that prompts an unsafe retry.
@@ -260,13 +262,16 @@ export class FtpWorkspace {
       if (error.code === 'ENOTDIR') throw new UserError('Local path is not a directory.');
       throw error;
     }
+    // Symlinks and special files are never transferred, so they are not compared.
+    const kept = dirents.filter(dirent => (dirent.isFile() || dirent.isDirectory()) && !safeExcluded(relative, dirent.name, this.config.extra));
     const entries = new Map();
-    for (const dirent of dirents) {
-      // Symlinks and special files are never transferred, so they are not compared.
-      if (!dirent.isFile() && !dirent.isDirectory()) continue;
-      if (safeExcluded(relative, dirent.name, this.config.extra)) continue;
-      const size = dirent.isFile() ? (await fs.lstat(path.join(directory, dirent.name))).size : null;
-      entries.set(dirent.name, { type: dirent.isFile() ? 'file' : 'directory', size });
+    // A directory entry has no size, so each file is asked for its own. A
+    // group at a time is several times faster than one by one, and does not
+    // hold a request per file in memory, as asking for all at once would.
+    for (let start = 0; start < kept.length; start += LOCAL_STAT_GROUP) {
+      const group = kept.slice(start, start + LOCAL_STAT_GROUP);
+      const sizes = await Promise.all(group.map(async dirent => dirent.isFile() ? (await fs.lstat(path.join(directory, dirent.name))).size : null));
+      group.forEach((dirent, index) => entries.set(dirent.name, { type: dirent.isFile() ? 'file' : 'directory', size: sizes[index] }));
     }
     return entries;
   }

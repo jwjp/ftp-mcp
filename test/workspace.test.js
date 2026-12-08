@@ -985,6 +985,26 @@ test('a recursive compare stops at its limits and says so', async t => {
   assert.equal(unread.entries[0].name, limited.nextCursor);
 });
 
+test('compare reads the sizes of a large local directory correctly', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // More files than are asked for at once, each of its own size, with a
+  // directory and an excluded name among them.
+  const names = Array.from({ length: 150 }, (_, index) => `f${String(index).padStart(3, '0')}.txt`);
+  await Promise.all(names.map((name, index) => fs.writeFile(path.join(root, name), 'x'.repeat(index))));
+  await fs.mkdir(path.join(root, 'f070'));
+  await fs.writeFile(path.join(root, '.env'), 'secret');
+  const files = new Map(names.map((name, index) => [name, Buffer.alloc(index === 149 ? 7 : index)]));
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files));
+  const { entries, truncated } = await workspace.compare('');
+  assert.equal(truncated, false);
+  assert.deepEqual(entries.map(entry => entry.name), ['f000.txt', ...names.slice(1, 71), 'f070', ...names.slice(71)].sort());
+  assert.deepEqual(entries.filter(entry => entry.type === 'file').map(entry => entry.localBytes), names.map((_, index) => index));
+  assert.deepEqual(entries.filter(entry => entry.status !== 'sameSize').map(entry => [entry.name, entry.status, entry.localBytes, entry.remoteBytes]), [
+    ['f070', 'localOnly', null, null], ['f149.txt', 'sizeDiffers', 149, 7]
+  ]);
+});
+
 test('compare hashes at most COMPARE_HASH_LIMIT same-size pairs per page', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
