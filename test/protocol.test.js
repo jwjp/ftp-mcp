@@ -43,6 +43,9 @@ for (const mode of ['legacy', 'auto']) {
       assert.deepEqual(upload.outputSchema.required.sort(), ['bytes', 'path', 'sha256', 'status']);
       const batch = tools.tools.find(tool => tool.name === 'remote_upload_batch');
       assert.deepEqual(batch.outputSchema.required.sort(), ['files', 'status']);
+      // A batch that stopped answers in this shape too, as an error result.
+      assert.deepEqual(batch.outputSchema.properties.status.enum, ['uploaded', 'stopped']);
+      assert.deepEqual(Object.keys(batch.outputSchema.properties).sort(), ['failed', 'files', 'notAttempted', 'status']);
       assert.deepEqual(batch.outputSchema.properties.files.items.required.sort(), ['bytes', 'path', 'sha256', 'status']);
       assert.equal(batch.annotations.destructiveHint, true);
       const blocked = await client.callTool({ name: 'remote_download', arguments: { path: '../secret' } });

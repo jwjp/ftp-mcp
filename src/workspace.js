@@ -590,7 +590,9 @@ export class FtpWorkspace {
 
   // Upload the files of one batch preview in order. A file that fails stops
   // the batch, since later files may depend on it; the files before it are
-  // complete uploads and stay.
+  // complete uploads and stay. The error says so in words and, as details,
+  // in the shape of a result, so a client need not take paths out of a
+  // sentence.
   async uploadBatch(token) {
     return this.#withWrite(async () => {
       if (this.previews.has(token) && !this.previews.get(token).files) throw new UserError('This token is for one file; pass it to remote_upload with its path.');
@@ -609,7 +611,9 @@ export class FtpWorkspace {
           const before = uploaded.length ? `Uploaded ${uploaded.map(item => item.path).join(', ')}. ` : '';
           const rest = batch.files.slice(index + 1).map(item => item.relative);
           const after = rest.length ? ` Not attempted: ${rest.join(', ')}.` : '';
-          throw new UserError(`${before}${file.relative} failed: ${reason}${after} Preview the files that were not uploaded again.`, { cause: error });
+          const stopped = new UserError(`${before}${file.relative} failed: ${reason}${after} Preview the files that were not uploaded again.`, { cause: error });
+          stopped.details = { status: 'stopped', files: uploaded, failed: { path: file.relative, reason }, notAttempted: rest };
+          throw stopped;
         }
       }
       return { status: 'uploaded', files: uploaded };

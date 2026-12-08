@@ -32,11 +32,11 @@ npm ci
 
 The MCP examples below use the GitHub checkout. After a global npm install, set the MCP command to `ftp-workspace-mcp` and omit the script path and `node` argument.
 
-Set the following variables in the environment that launches the MCP server. Keep passwords, private keys, and passphrases out of the project, chat, Git, `CLAUDE.md`, and shared MCP configuration. This server does not load `.env` files. An empty or whitespace-only value counts as unset, so an unresolved `${NAME}` reference falls back to the former `FTP_*` name or the default instead of overriding it.
+Set the following variables in the environment that launches the MCP server. Keep passwords, private keys, and passphrases out of the project, chat, Git, `CLAUDE.md`, and shared MCP configuration. This server does not load `.env` files. An empty or whitespace-only value counts as unset, so an unresolved `${NAME}` reference falls back to the default instead of overriding it.
 
 | Variable | Meaning |
 | --- | --- |
-| `REMOTE_PROTOCOL` | `ftp`, `sftp`, `ftps`, or `ftps-implicit`; set explicitly |
+| `REMOTE_PROTOCOL` | `ftp`, `sftp`, `ftps`, or `ftps-implicit` |
 | `REMOTE_HOST` | Remote server hostname, without a URL scheme |
 | `REMOTE_USER` | Remote username |
 | `REMOTE_PASSWORD` | FTP/FTPS password, or SFTP password if not using a private key |
@@ -62,7 +62,7 @@ ftp-workspace-mcp --check
 
 It connects, lists the remote root, prints what it found, and changes nothing. On failure it prints what to fix, or the server's own error, and exits with status 1.
 
-The former `FTP_*` variables still work for existing FTP/FTPS configurations. A missing `REMOTE_PROTOCOL` follows the old `FTP_SECURE` setting (`true` → `ftps`, `false` → `ftp`, `implicit` → `ftps-implicit`). If neither is set, the server uses `ftps` and prints a warning to stderr at startup. New configurations should use the `REMOTE_*` names and explicitly set the protocol.
+Versions before 0.12 also read `FTP_*` names. They are no longer read, and `REMOTE_PROTOCOL` no longer defaults to `ftps`. The server refuses to start while one of the old names is set, so that an exclusion or a size limit is not dropped unnoticed. Rename `FTP_PASS` to `REMOTE_PASSWORD`, `FTP_REMOTE_ROOT` to `REMOTE_ROOT`, `FTP_LOCAL_ROOT` to `LOCAL_ROOT`, and `FTP_HOST`, `FTP_USER`, `FTP_PORT`, `FTP_EXCLUDE`, and `FTP_MAX_FILE_BYTES` to the same name with `REMOTE_`. Replace `FTP_SECURE` with `REMOTE_PROTOCOL`: `true` or unset becomes `ftps`, `false` becomes `ftp`, and `implicit` becomes `ftps-implicit`.
 
 The built-in exclusion list blocks these names anywhere in the path: version control (`.git`, `.hg`), `.env` and `.env.*`, `vendor`, `node_modules`, credential files (`.ssh`, `.netrc`, `.git-credentials`, `.htpasswd`, `.npmrc`, `.pypirc`, `.pgpass`), and agent, editor, or MCP configuration (`.mcp.json`, `.claude`, `.codex`, `.cursor`, `.gemini`, `.vscode`). Configuration is excluded because a downloaded file could make a local agent or editor run commands, for example through an MCP server definition, a task that runs when the folder opens, or a Mercurial hook. Credential files are excluded so an upload cannot publish a token. There is no setting to allow a built-in exclusion. Extra entries match a name segment or an exact relative path and its descendants, case-insensitively. Review exclusions for each project. Install dependencies or build generated files locally when appropriate.
 
@@ -130,7 +130,7 @@ Replace the script path and set the required variables locally before starting C
 4. `remote_preview_upload({"path":"src/example.php"})`. Review the path and both hashes. It returns an `uploadToken` when content differs. `createDirectories` lists remote parent directories that do not exist yet; the upload creates them.
 5. `remote_upload({"path":"src/example.php","uploadToken":"..."})` within ten minutes. A changed local or remote file invalidates the preview, and so does a listed directory that someone else created in the meantime. The result lists any `createdDirectories`.
 
-For several files, `remote_preview_upload_batch({"paths":["src/a.php","src/b.php"]})` previews up to 20 named files and returns one `uploadToken` for those that differ, and `remote_upload_batch({"uploadToken":"..."})` uploads them one after another. Each file is checked and verified exactly as a single upload is. The batch stops at the first file that fails: the error names the files uploaded before it, the reason, and the files not attempted. The files already uploaded stay uploaded, so a batch is not all-or-nothing. Files are always named one by one; there is no directory sync.
+For several files, `remote_preview_upload_batch({"paths":["src/a.php","src/b.php"]})` previews up to 20 named files and returns one `uploadToken` for those that differ, and `remote_upload_batch({"uploadToken":"..."})` uploads them one after another. Each file is checked and verified exactly as a single upload is. The batch stops at the first file that fails: the error names the files uploaded before it, the reason, and the files not attempted, and carries the same as structured content (`status` is `stopped`, with `files`, `failed`, and `notAttempted`). The files already uploaded stay uploaded, so a batch is not all-or-nothing. Files are always named one by one; there is no directory sync.
 
 Each tool declares an output schema and returns its result as `structuredContent`, with the same JSON in a text block for clients that read only text. A listed `size` is `null` when the server's listing gives none.
 

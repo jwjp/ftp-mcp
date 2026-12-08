@@ -6,37 +6,30 @@ import { relativePath, UserError, withinRoot } from './paths.js';
 
 export const DEFAULT_SFTP_TIMEOUT_MS = 30_000;
 export const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+const FORMER_NAMES = /^FTP_(HOST|USER|PASS|REMOTE_ROOT|LOCAL_ROOT|SECURE|PORT|EXCLUDE|MAX_FILE_BYTES)$/u;
 
 // `home` is where the user's .ssh/known_hosts is looked up.
 export function loadConfig(env = process.env, { home = os.homedir() } = {}) {
   // MCP clients often substitute an unset variable reference such as
   // "${MY_REMOTE_HOST}" with an empty string, and a hand-edited value may be
-  // only spaces. Treat blank values as unset so they fall back to legacy names
-  // and defaults instead of overriding them. Other values keep their spaces,
-  // which a password may contain.
+  // only spaces. Treat blank values as unset so they fall back to defaults
+  // instead of overriding them. Other values keep their spaces, which a
+  // password may contain.
   env = Object.fromEntries(Object.entries(env).filter(([, value]) => typeof value !== 'string' || value.trim() !== ''));
-  const get = (name, legacy) => env[name] ?? env[legacy];
-  const legacyProtocol = env.FTP_SECURE === 'false' ? 'ftp' : env.FTP_SECURE === 'implicit' ? 'ftps-implicit' : 'ftps';
-  const protocol = env.REMOTE_PROTOCOL ?? legacyProtocol;
+  // Versions before 0.12 read these names. Ignoring one in silence could
+  // drop an exclusion or a size limit the user still counts on.
+  const former = Object.keys(env).filter(name => FORMER_NAMES.test(name));
+  if (former.length) throw new UserError(`${former.join(', ')} ${former.length === 1 ? 'is' : 'are'} no longer read. Use the REMOTE_* names from the README.`);
+  const { REMOTE_PROTOCOL: protocol, REMOTE_HOST: host, REMOTE_USER: user, REMOTE_PASSWORD: password, REMOTE_ROOT: root, LOCAL_ROOT: local } = env;
+  for (const name of ['REMOTE_PROTOCOL', 'REMOTE_HOST', 'REMOTE_USER', 'REMOTE_ROOT', 'LOCAL_ROOT']) {
+    if (!env[name]) throw new UserError(`Missing ${name}.`);
+  }
   if (!['ftp', 'ftps', 'ftps-implicit', 'sftp'].includes(protocol)) {
     throw new UserError('REMOTE_PROTOCOL must be ftp, ftps, ftps-implicit, or sftp.');
   }
   const warnings = [];
-  // Older configurations relied on FTPS as the default. Keep that behavior,
-  // but say so: an SFTP or plain FTP server would otherwise fail confusingly.
-  if (env.REMOTE_PROTOCOL === undefined && env.FTP_SECURE === undefined) {
-    warnings.push('REMOTE_PROTOCOL is not set; using explicit FTPS (ftps). Set REMOTE_PROTOCOL to ftp, ftps, ftps-implicit, or sftp.');
-  }
   if (protocol === 'ftp') {
     warnings.push('plain FTP sends the password and files unencrypted. Use sftp or ftps if the server supports it.');
-  }
-  const host = get('REMOTE_HOST', 'FTP_HOST');
-  const user = get('REMOTE_USER', 'FTP_USER');
-  const password = get('REMOTE_PASSWORD', 'FTP_PASS');
-  const root = get('REMOTE_ROOT', 'FTP_REMOTE_ROOT');
-  const local = get('LOCAL_ROOT', 'FTP_LOCAL_ROOT');
-  for (const [name, value] of [['REMOTE_HOST', host], ['REMOTE_USER', user], ['REMOTE_ROOT', root], ['LOCAL_ROOT', local]]) {
-    if (!value) throw new UserError(`Missing ${name}.`);
   }
   if (/[\x00-\x1f\x7f]/u.test(host) || /[\x00-\x1f\x7f]/u.test(user)) throw new UserError('Invalid remote host or user.');
   if (/[\s/@]/u.test(host)) throw new UserError('REMOTE_HOST must be a hostname or IP address, without a scheme, user, or path.');
@@ -46,11 +39,11 @@ export function loadConfig(env = process.env, { home = os.homedir() } = {}) {
   const localRoot = fs.realpathSync.native(local);
 
   const defaultPort = protocol === 'sftp' ? 22 : protocol === 'ftps-implicit' ? 990 : 21;
-  const port = Number(get('REMOTE_PORT', 'FTP_PORT') || defaultPort);
+  const port = Number(env.REMOTE_PORT || defaultPort);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new UserError('REMOTE_PORT must be 1–65535.');
-  const extra = (get('REMOTE_EXCLUDE', 'FTP_EXCLUDE') || '').split(',').map(s => s.trim()).filter(Boolean);
+  const extra = (env.REMOTE_EXCLUDE || '').split(',').map(s => s.trim()).filter(Boolean);
   for (const item of extra) relativePath(item);
-  const maxBytes = Number(get('REMOTE_MAX_FILE_BYTES', 'FTP_MAX_FILE_BYTES') || 10 * 1024 * 1024);
+  const maxBytes = Number(env.REMOTE_MAX_FILE_BYTES || 10 * 1024 * 1024);
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 100 * 1024 * 1024) throw new UserError('REMOTE_MAX_FILE_BYTES must be between 1 and 104857600.');
   const idleTimeoutMs = Number(env.REMOTE_IDLE_TIMEOUT_MS || DEFAULT_IDLE_TIMEOUT_MS);
   if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 0 || idleTimeoutMs > 2_147_483_647) {
