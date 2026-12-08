@@ -178,8 +178,13 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   const local = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-sftp-'));
   t.after(() => fs.rm(local, { recursive: true, force: true }));
   const files = new Map([['/project/src/a.php', Buffer.from('old')]]);
+  const noDelay = [];
+  let connects = 0;
   const fake = {
+    client: { setNoDelay(value) { noDelay.push(value); } },
     async connect(options) {
+      // The socket exists only once the connection does.
+      assert.equal(noDelay.length, connects++);
       assert.equal(options.hostVerifier(hostKey), true);
       assert.equal(options.hostVerifier(Buffer.from('wrong key')), false);
       assert.equal(options.password, 'p');
@@ -217,6 +222,8 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   const config = { protocol: 'sftp', host: 'example.com', port: 22, user: 'u', password: 'p', remoteRoot: '/project', localRoot: local, extra: [], maxBytes: 1024, sftpHostKeySha256: fingerprint };
   const workspace = new FtpWorkspace(config, () => new SftpTransport(config, fake));
   assert.deepEqual((await workspace.list()).entries.map(item => item.name), ['src']);
+  // Small writes are sent at once instead of waiting for an acknowledgment.
+  assert.deepEqual(noDelay, [true]);
   await assert.rejects(workspace.download('link'), /symlink/i);
   assert.equal((await workspace.download('src/a.php')).status, 'downloaded');
   await fs.writeFile(path.join(local, 'src', 'a.php'), 'new');
@@ -275,6 +282,7 @@ test('SFTP transport reads a private key file without exposing it in results', a
     host: 'example.com', port: 22, user: 'u', password: null,
     sftpPrivateKeyFile: key, sftpPassphrase: 'passphrase', sftpHostKeySha256: fingerprint
   }, {
+    client: { setNoDelay() {} },
     async connect(options) {
       assert.equal(options.privateKey.toString(), 'test private key');
       assert.equal(options.passphrase, 'passphrase');
