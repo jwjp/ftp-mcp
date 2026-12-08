@@ -825,7 +825,112 @@ test('a recursive compare reports only what differs, through directories on both
   assert.deepEqual(hashed.entries.map(entry => [entry.name, entry.status]), [
     ['edited.php', 'differs'], ['lib/deep/gone.php', 'remoteOnly'], ['lib/deep/longer.php', 'sizeDiffers'], ['lib/deep/new.php', 'localOnly']
   ]);
-  await assert.rejects(workspace.compare('src', 'a.php', false, true), /has no pages/);
+  // A cursor is the path to examine first. One that is gone by now resumes
+  // at the next name, and directories on the way to it are entered again.
+  for (const cursor of ['lib/deep/longer.php', 'lib/deep/h']) {
+    const resumed = await workspace.compare('src', cursor, false, true);
+    assert.deepEqual(resumed.entries.map(entry => entry.name), ['lib/deep/longer.php', 'lib/deep/new.php']);
+    assert.equal(resumed.truncated, false);
+  }
+  assert.deepEqual((await workspace.compare('src', 'lib/zzz', false, true)).entries, []);
+});
+
+test('a recursive compare resumes where it stopped, also when it found nothing', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // More identical directories than two calls list, below one directory,
+  // and a single difference after all of them.
+  const files = new Map();
+  const count = COMPARE_TREE_DIRECTORIES * 2 + 10;
+  for (let i = 0; i < count; i++) {
+    const name = `tree/d${String(i).padStart(3, '0')}`;
+    await fs.mkdir(path.join(root, name), { recursive: true });
+    await fs.writeFile(path.join(root, name, 'same.php'), 's');
+    files.set(`${name}/same.php`, Buffer.from('s'));
+  }
+  await fs.writeFile(path.join(root, 'tree', 'last.php'), 'local');
+  const fake = fakeClient(files);
+  const listed = [];
+  const list = fake.list;
+  fake.list = async dir => { listed.push(dir); return list(dir); };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  const cursors = [];
+  let result = await workspace.compare('', '', false, true);
+  const readsPerCall = [listed.length];
+  let previousReads = listed.length;
+  while (result.truncated) {
+    assert.deepEqual(result.entries, []);
+    cursors.push(result.nextCursor);
+    result = await workspace.compare('', result.nextCursor, false, true);
+    readsPerCall.push(listed.length - previousReads);
+    previousReads = listed.length;
+  }
+  // Every call lists the start, tree, and 48 more: the way back to a cursor
+  // counts toward the limit like any other directory.
+  assert.deepEqual(cursors, ['tree/d048', 'tree/d096']);
+  assert.deepEqual(readsPerCall, [COMPARE_TREE_DIRECTORIES, COMPARE_TREE_DIRECTORIES, 16]);
+  assert.deepEqual(result.entries.map(entry => [entry.name, entry.status]), [['tree/last.php', 'localOnly']]);
+  assert.equal(result.nextCursor, null);
+  const visited = listed.filter(dir => dir.startsWith('tree/'));
+  assert.equal(visited.length, count);
+  assert.equal(new Set(visited).size, count, 'no directory below the cursor is listed twice');
+});
+
+test('a recursive compare counts the listings that find its start', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const files = new Map();
+  for (let i = 0; i < COMPARE_TREE_DIRECTORIES + 10; i++) {
+    const name = `a/b/c/d${String(i).padStart(2, '0')}`;
+    await fs.mkdir(path.join(root, name), { recursive: true });
+    files.set(`${name}/remote.php`, Buffer.from('r'));
+  }
+  const fake = fakeClient(files);
+  let lists = 0;
+  const list = fake.list;
+  fake.list = async dir => { lists++; return list(dir); };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  // Three listings find a/b/c, one reads it, and 46 are left for what is below.
+  const first = await workspace.compare('a/b/c', '', false, true);
+  assert.equal(lists, COMPARE_TREE_DIRECTORIES);
+  assert.equal(first.nextCursor, 'd46');
+  assert.equal(first.entries.length, 46);
+  lists = 0;
+  const second = await workspace.compare('a/b/c', first.nextCursor, false, true);
+  assert.equal(lists, 4 + 14);
+  assert.equal(second.truncated, false);
+  assert.equal(second.entries.length, 14);
+});
+
+test('a recursive compare moves forward from a cursor deeper than its directory limit', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // One chain of directories, with a single difference at its end.
+  const depth = COMPARE_TREE_DIRECTORIES + 5;
+  const chain = Array(depth).fill('n').join('/');
+  await fs.mkdir(path.join(root, chain), { recursive: true });
+  await fs.writeFile(path.join(root, chain, 'same.php'), 's');
+  await fs.writeFile(path.join(root, chain, 'new.php'), 'local');
+  const fake = fakeClient(new Map([[`${chain}/same.php`, Buffer.from('s')]]));
+  let lists = 0;
+  const list = fake.list;
+  fake.list = async dir => { lists++; return list(dir); };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  let result = await workspace.compare('', '', false, true);
+  assert.equal(lists, COMPARE_TREE_DIRECTORIES);
+  const depths = [];
+  while (result.truncated) {
+    const cursorDepth = result.nextCursor.split('/').length;
+    depths.push(cursorDepth);
+    lists = 0;
+    result = await workspace.compare('', result.nextCursor, false, true);
+    // The start, the way to the cursor, and the cursor's own directory.
+    assert.ok(lists <= Math.max(COMPARE_TREE_DIRECTORIES, cursorDepth + 1), `${lists} listings from a cursor ${cursorDepth} deep`);
+  }
+  // Within the limit a call gets as far as the limit allows; beyond it, one
+  // directory further each time.
+  assert.deepEqual(depths, [50, 51, 52, 53, 54, 55]);
+  assert.deepEqual(result.entries.map(entry => [entry.name, entry.status]), [[`${chain}/new.php`, 'localOnly']]);
 });
 
 test('a recursive compare stops at its limits and says so', async t => {
@@ -841,16 +946,24 @@ test('a recursive compare stops at its limits and says so', async t => {
   const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files));
   const wide = await workspace.compare('', '', false, true);
   assert.equal(wide.truncated, true);
-  assert.equal(wide.nextCursor, null);
   // The start directory counts as one of the directories listed.
   assert.equal(wide.entries.length, COMPARE_TREE_DIRECTORIES - 1);
   assert.equal(wide.entries.at(-1).name, `d${COMPARE_TREE_DIRECTORIES - 2}/remote.php`);
+  // The cursor is the directory it did not enter, and the next call starts there.
+  assert.equal(wide.nextCursor, `d${COMPARE_TREE_DIRECTORIES - 1}`);
+  const rest = await workspace.compare('', wide.nextCursor, false, true);
+  assert.equal(rest.truncated, false);
+  assert.deepEqual(rest.entries.map(entry => entry.name), Array.from({ length: 6 }, (_, i) => `d${COMPARE_TREE_DIRECTORIES - 1 + i}/remote.php`));
   // More differences than one result holds.
   const many = new Map(Array.from({ length: LIST_LIMIT + 1 }, (_, i) => [`only/f${i}.php`, Buffer.from('r')]));
   await fs.mkdir(path.join(root, 'only'));
-  const long = await new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(many)).compare('only', '', false, true);
+  const full = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(many));
+  const long = await full.compare('only', '', false, true);
   assert.equal(long.truncated, true);
   assert.equal(long.entries.length, LIST_LIMIT);
+  const lastName = [...many.keys()].map(name => name.slice('only/'.length)).sort().at(-1);
+  assert.equal(long.nextCursor, lastName);
+  assert.deepEqual((await full.compare('only', long.nextCursor, false, true)).entries.map(entry => entry.name), [lastName]);
   // More same-size files than the hash budget.
   const same = new Map();
   await fs.mkdir(path.join(root, 'same'));
@@ -858,10 +971,18 @@ test('a recursive compare stops at its limits and says so', async t => {
     await fs.writeFile(path.join(root, 'same', `f${i}.php`), 'x');
     same.set(`same/f${i}.php`, Buffer.from('y'));
   }
-  const limited = await new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(same)).compare('same', '', true, true);
+  // A file left unread is not taken as unchanged: the call stops in front of it.
+  const hashing = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(same));
+  const limited = await hashing.compare('same', '', true, true);
   assert.equal(limited.hashLimited, true);
+  assert.equal(limited.truncated, true);
   assert.equal(limited.entries.length, COMPARE_HASH_LIMIT);
   assert.ok(limited.entries.every(entry => entry.status === 'differs'));
+  const unread = await hashing.compare('same', limited.nextCursor, true, true);
+  assert.equal(unread.hashLimited, false);
+  assert.equal(unread.truncated, false);
+  assert.deepEqual(unread.entries.map(entry => entry.status), ['differs', 'differs']);
+  assert.equal(unread.entries[0].name, limited.nextCursor);
 });
 
 test('compare hashes at most COMPARE_HASH_LIMIT same-size pairs per page', async t => {
@@ -884,7 +1005,8 @@ test('compare hashes at most COMPARE_HASH_LIMIT same-size pairs per page', async
   assert.deepEqual(result.entries.map(entry => entry.status), [...Array(20).fill('same'), ...Array(5).fill('sameSize')]);
 });
 
-test('an FTP replacement takes permission bits from listings it already read', async t => {
+// unix: whether the server's listing carries permission bits.
+async function ftpReplacement(t, unix) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   await fs.mkdir(path.join(root, 'site'));
@@ -913,8 +1035,8 @@ test('an FTP replacement takes permission bits from listings it already read', a
         const rest = name.slice(prefix.length);
         const first = rest.split('/')[0];
         entries.set(first, rest.includes('/')
-          ? { name: first, type: FileType.Directory, size: 0, permissions: bits(0o755) }
-          : { name: first, type: FileType.File, size: file.data.length, permissions: bits(file.mode) });
+          ? { name: first, type: FileType.Directory, size: 0, ...(unix ? { permissions: bits(0o755) } : {}) }
+          : { name: first, type: FileType.File, size: file.data.length, ...(unix ? { permissions: bits(file.mode) } : {}) });
       }
       return [...entries.values()];
     },
@@ -927,8 +1049,26 @@ test('an FTP replacement takes permission bits from listings it already read', a
   commands.length = 0;
   const result = await workspace.upload('site/config.php', preview.uploadToken);
   assert.equal(result.warning, undefined);
-  assert.deepEqual(files.get('site/config.php'), { data: Buffer.from('new secret'), mode: 0o600 });
+  return {
+    file: files.get('site/config.php'),
+    lists: commands.filter(command => command.startsWith('LIST')).length,
+    sent: commands.filter(command => !command.startsWith('LIST')).map(command => command.replace(/\.mcp-upload-[^ ]+$/u, 'stage'))
+  };
+}
+
+test('an FTP replacement takes permission bits from listings it already read', async t => {
+  const { file, lists, sent } = await ftpReplacement(t, true);
+  assert.deepEqual(file, { data: Buffer.from('new secret'), mode: 0o600 });
   // No LIST beyond the upload's own checks; the mode came from those listings.
-  assert.equal(commands.filter(command => command.startsWith('LIST')).length, 5);
-  assert.deepEqual(commands.filter(command => !command.startsWith('LIST')).map(command => command.replace(/\.mcp-upload-[^ ]+$/u, 'stage')), ['SITE CHMOD 600 site/stage', 'RNFR site/stage', 'RNTO site/config.php']);
+  assert.equal(lists, 5);
+  assert.deepEqual(sent, ['SITE CHMOD 600 site/stage', 'RNFR site/stage', 'RNTO site/config.php']);
+});
+
+test('an FTP replacement asks nothing more of a server that lists no permissions', async t => {
+  const { file, lists, sent } = await ftpReplacement(t, false);
+  assert.equal(file.data.toString(), 'new secret');
+  // The listing is the only source of FTP permissions, so another LIST
+  // would not have them either.
+  assert.equal(lists, 5);
+  assert.deepEqual(sent, ['RNFR site/stage', 'RNTO site/config.php']);
 });

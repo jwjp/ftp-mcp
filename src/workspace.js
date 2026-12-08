@@ -12,8 +12,10 @@ const LOCAL_HASH_CHUNK_BYTES = 1024 * 1024;
 export const LIST_LIMIT = 200;
 // Same-size file pairs hashed per remote_compare page when hash is true.
 export const COMPARE_HASH_LIMIT = 20;
-// Directories one recursive remote_compare lists on each side, the start
-// included. Each costs a LIST, so the limit bounds how long one call can take.
+// Directories one recursive remote_compare lists on the remote side per call:
+// the way to the start, the start, and the way back to a cursor included.
+// Each costs a LIST. A deep start path or cursor may exceed the limit while
+// revisiting its ancestors and examining one new directory to move forward.
 export const COMPARE_TREE_DIRECTORIES = 50;
 // Files one remote_preview_upload_batch may name. Each is read in full on
 // both sides, so the limit bounds how long one call can take.
@@ -32,6 +34,53 @@ async function writeAll(handle, chunk) {
     const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset);
     offset += bytesWritten;
   }
+}
+
+const byName = (a, b) => a < b ? -1 : Number(a > b);
+
+// A preview's token works once, within ten minutes, for the path it was
+// issued for; a batch has no path of its own. A store keeps the 100 newest.
+function issue(store, record) {
+  const token = randomUUID();
+  if (store.size >= 100) store.delete(store.keys().next().value);
+  store.set(token, { ...record, expires: Date.now() + 10 * 60_000 });
+  return token;
+}
+
+function redeem(store, token, relative, previewTool) {
+  const record = store.get(token);
+  if (!record || record.relative !== relative || record.expires < Date.now()) {
+    throw new UserError(`Run ${previewTool} again; its token is missing or expired.`);
+  }
+  store.delete(token);
+  return record;
+}
+
+// A connection as one operation uses it, noting in `state` whether any of its
+// requests failed. An operation that stops between requests, as when the
+// remote file does not exist or the local copy differs, got a complete reply
+// to everything it asked, so its connection is as usable as after a success.
+// One that stops because a request failed may have left a transfer half done.
+function watched(connection, state) {
+  return new Proxy(connection, {
+    get(target, name) {
+      const member = target[name];
+      if (typeof member !== 'function') return member;
+      return (...args) => {
+        let outcome;
+        try { outcome = member.apply(target, args); }
+        catch (error) {
+          state.failed = true;
+          throw error;
+        }
+        if (typeof outcome?.then !== 'function') return outcome;
+        return outcome.then(value => value, error => {
+          state.failed = true;
+          throw error;
+        });
+      };
+    }
+  });
 }
 
 export class FtpWorkspace {
@@ -67,20 +116,21 @@ export class FtpWorkspace {
   }
 
   async #useClient(action) {
-    const client = await this.#acquire();
+    const connection = await this.#acquire();
+    const state = { failed: false };
+    const client = watched(connection, state);
     this.#verified.set(client, new Set());
     let result;
     try {
       result = await action(client);
     } catch (error) {
-      this.#verified.delete(client);
-      // A failed operation can leave a transfer half done or the connection
-      // in an unknown state. Never hand that connection to the next caller.
-      await closeQuietly(client);
+      // A request that failed can leave a transfer half done or a reply
+      // outstanding. Never hand that connection to the next caller.
+      if (state.failed) await closeQuietly(connection);
+      else await this.#release(connection);
       throw error;
     }
-    this.#verified.delete(client);
-    await this.#release(client);
+    await this.#release(connection);
     return result;
   }
 
@@ -134,42 +184,45 @@ export class FtpWorkspace {
     }
   }
 
-  async entry(client, relative) {
-    const parts = relative.split('/');
-    const verified = this.#verified.get(client);
-    for (let i = 0; i < parts.length; i++) {
-      const directory = parts.slice(0, i + 1).join('/');
-      if (i < parts.length - 1 && verified?.has(directory)) continue;
-      const parent = parts.slice(0, i).join('/') || '.';
-      const entries = await client.list(parent);
-      const found = entries.find(item => item.name === parts[i]);
-      if (!found) {
-        if (i === parts.length - 1) return null;
-        throw new UserError('Remote parent directory does not exist.');
-      }
-      if (found.type === FileType.SymbolicLink) throw new UserError('Remote symlink paths are not allowed.');
-      if (i < parts.length - 1 && found.type !== FileType.Directory) throw new UserError('Remote parent is not a directory.');
-      if (i === parts.length - 1) return found;
-      verified?.add(directory);
-    }
+  // What the listing of its parent says about component `i` of a path, or
+  // null if it is not there.
+  async #component(client, parts, i) {
+    const found = (await client.list(parts.slice(0, i).join('/') || '.')).find(item => item.name === parts[i]);
+    if (found?.type === FileType.SymbolicLink) throw new UserError('Remote symlink paths are not allowed.');
+    return found ?? null;
   }
 
-  // The parent directories of a file that do not exist yet, outermost first.
-  // An existing parent must be a real directory.
-  async #missingDirectories(client, relative) {
-    const parts = relative.split('/').slice(0, -1);
+  // How many of the directories above the last component exist, outermost
+  // first. An existing one must be a real directory.
+  async #existingParents(client, parts) {
     const verified = this.#verified.get(client);
-    for (let i = 0; i < parts.length; i++) {
+    for (let i = 0; i < parts.length - 1; i++) {
       const directory = parts.slice(0, i + 1).join('/');
       if (verified?.has(directory)) continue;
-      const parent = parts.slice(0, i).join('/') || '.';
-      const found = (await client.list(parent)).find(item => item.name === parts[i]);
-      if (!found) return parts.slice(i).map((_, j) => parts.slice(0, i + j + 1).join('/'));
-      if (found.type === FileType.SymbolicLink) throw new UserError('Remote symlink paths are not allowed.');
+      const found = await this.#component(client, parts, i);
+      if (!found) return i;
       if (found.type !== FileType.Directory) throw new UserError('Remote parent is not a directory.');
       verified?.add(directory);
     }
-    return [];
+    return parts.length - 1;
+  }
+
+  async entry(client, relative) {
+    const parts = relative.split('/');
+    if (await this.#existingParents(client, parts) < parts.length - 1) throw new UserError('Remote parent directory does not exist.');
+    return this.#component(client, parts, parts.length - 1);
+  }
+
+  // The parent directories of a file that do not exist yet, outermost first.
+  async #missingDirectories(client, relative) {
+    const parts = relative.split('/');
+    const existing = await this.#existingParents(client, parts);
+    return parts.slice(existing, -1).map((_, i) => parts.slice(0, existing + i + 1).join('/'));
+  }
+
+  // The entries of a listing of `relative` that the tools may see.
+  #visible(relative, listing) {
+    return listing.filter(item => !item.name.includes('/') && item.type !== FileType.SymbolicLink && !safeExcluded(relative, item.name, this.config.extra));
   }
 
   async list(relative = '', cursor = '') {
@@ -184,9 +237,7 @@ export class FtpWorkspace {
       // version of the target under a backup name. The tools exclude both, so
       // without this nobody would learn that they exist.
       const leftovers = listing.filter(item => item.type === FileType.File && isRemoteTransferFile(item.name)).map(item => item.name).sort();
-      const allowed = listing
-        .filter(item => item.name > cursor && !item.name.includes('/') && !safeExcluded(relative, item.name, this.config.extra) && item.type !== FileType.SymbolicLink)
-        .sort((a, b) => a.name < b.name ? -1 : Number(a.name > b.name));
+      const allowed = this.#visible(relative, listing).filter(item => item.name > cursor).sort((a, b) => byName(a.name, b.name));
       const page = allowed.slice(0, LIST_LIMIT);
       const truncated = allowed.length > LIST_LIMIT;
       return {
@@ -223,8 +274,7 @@ export class FtpWorkspace {
   // The entries of one remote directory that the tools may see, by name.
   async #remoteEntries(client, relative) {
     const remote = new Map();
-    for (const item of await client.list(relative || '.')) {
-      if (item.name.includes('/') || item.type === FileType.SymbolicLink || safeExcluded(relative, item.name, this.config.extra)) continue;
+    for (const item of this.#visible(relative, await client.list(relative || '.'))) {
       // A directory's listed size (often 4096) says nothing about its contents.
       const directory = item.type === FileType.Directory;
       remote.set(item.name, { type: directory ? 'directory' : 'file', size: !directory && Number.isFinite(item.size) ? item.size : null });
@@ -249,55 +299,77 @@ export class FtpWorkspace {
   // listings, and with hash also the contents of same-size files. One level
   // deep it reports every entry, in pages. With recursive it also descends
   // into directories that exist on both sides and reports only what differs.
+  // A page's cursor is the last name it showed. A recursive call's cursor is
+  // the path it stopped in front of, which the next call examines first.
   async compare(relative = '', cursor = '', hash = false, recursive = false) {
     relative = safePath(relative, this.config.extra, { allowRoot: true });
-    if (recursive && cursor) throw new UserError('A recursive comparison has no pages; leave cursor out.');
     const local = await this.#localEntries(relative);
     return this.withClient(async client => {
       const found = relative ? await this.entry(client, relative) : { type: FileType.Directory };
       if (found && found.type !== FileType.Directory) throw new UserError('Remote path is not a directory.');
       const remote = found ? await this.#remoteEntries(client, relative) : null;
-      const sorted = (mine, theirs) => [...new Set([...(mine?.keys() ?? []), ...(theirs?.keys() ?? [])])].sort((a, b) => a < b ? -1 : Number(a > b));
+      const sorted = (mine, theirs) => [...new Set([...(mine?.keys() ?? []), ...(theirs?.keys() ?? [])])].sort(byName);
       let hashed = 0;
       let hashLimited = false;
       // Read both copies of a same-size file, while the hash budget lasts.
+      // False if the file was left unread because the budget is spent.
       const settle = async (entry, child) => {
-        if (!hash || entry.status !== 'sameSize' || entry.localBytes > this.config.maxBytes) return;
+        if (!hash || entry.status !== 'sameSize' || entry.localBytes > this.config.maxBytes) return true;
         if (hashed >= COMPARE_HASH_LIMIT) {
           hashLimited = true;
-          return;
+          return false;
         }
         hashed++;
         const [localFile, remoteFile] = [await this.localFile(child), await this.readRemote(client, child)];
         entry.status = localFile.sha256 === remoteFile?.sha256 ? 'same' : 'differs';
+        return true;
       };
       const entries = [];
       let truncated = false;
       let nextCursor = null;
       if (recursive) {
-        let directories = 1;
-        // Depth first in name order, so the result reads like a sorted tree.
-        const walk = async (prefix, mine, theirs) => {
+        // Finding the start took one listing for each part of its path. The
+        // directories that lead back to the cursor are listed again, to go on
+        // with what follows the cursor in each. Both count like any other.
+        // `fresh` says this call examined something an earlier one had not:
+        // until then no limit stops it, so that a start or a cursor deeper
+        // than the directory limit still moves forward.
+        let directories = 1 + (relative ? relative.split('/').length : 0);
+        let fresh = false;
+        const stop = shown => {
+          truncated = true;
+          nextCursor = shown;
+        };
+        // Depth first in name order, so the result reads like a sorted tree
+        // and a path says where a call stopped. `resume` is what is left of
+        // the cursor below this directory: names before its first part were
+        // examined by an earlier call.
+        const walk = async (prefix, mine, theirs, resume) => {
           for (const name of sorted(mine, theirs)) {
+            if (resume && name < resume[0]) continue;
+            const below = resume && name === resume[0] && resume.length > 1 ? resume.slice(1) : null;
+            resume = null;
             const shown = prefix ? `${prefix}/${name}` : name;
             const child = relative ? `${relative}/${shown}` : shown;
             const entry = this.#status(name, mine?.get(name), theirs?.get(name));
             if (entry.status === 'both') {
-              if (directories >= COMPARE_TREE_DIRECTORIES) truncated = true;
-              else {
-                directories++;
-                await walk(shown, await this.#localEntries(child), await this.#remoteEntries(client, child));
+              if (!below) {
+                if (directories >= COMPARE_TREE_DIRECTORIES && fresh) return stop(shown);
+                fresh = true;
               }
+              directories++;
+              await walk(shown, await this.#localEntries(child), await this.#remoteEntries(client, child), below);
+              if (truncated) return;
             } else {
-              await settle(entry, child);
+              if (!await settle(entry, child)) return stop(shown);
+              fresh = true;
               if (entry.status === 'sameSize' || entry.status === 'same') continue;
-              if (entries.length >= LIST_LIMIT) truncated = true;
-              else entries.push({ ...entry, name: shown });
+              if (entries.length >= LIST_LIMIT) return stop(shown);
+              entries.push({ ...entry, name: shown });
             }
-            if (truncated) return;
           }
         };
-        await walk('', local, remote);
+        await walk('', local, remote, cursor ? cursor.split('/') : null);
       } else {
         const names = sorted(local, remote).filter(name => name > cursor);
         const page = names.slice(0, LIST_LIMIT);
@@ -450,7 +522,7 @@ export class FtpWorkspace {
     if (local.sha256 === null) throw new UserError('Local file does not exist.');
     return this.withClient(async client => {
       const { changed, record, shown } = await this.#preview(client, relative, local);
-      return { ...shown, uploadToken: changed ? this.#issue(record) : null };
+      return { ...shown, uploadToken: changed ? issue(this.previews, record) : null };
     });
   }
 
@@ -470,13 +542,6 @@ export class FtpWorkspace {
       record: { relative, localSha256, remoteSha256, remoteBytes, createDirectories },
       shown: { path: relative, changed, localSha256, remoteSha256, localBytes: local.bytes, remoteBytes, createDirectories }
     };
-  }
-
-  #issue(record) {
-    const token = randomUUID();
-    if (this.previews.size >= 100) this.previews.delete(this.previews.keys().next().value);
-    this.previews.set(token, { ...record, expires: Date.now() + 10 * 60_000 });
-    return token;
   }
 
   // Preview several named files and issue one token for those that differ.
@@ -508,7 +573,7 @@ export class FtpWorkspace {
       const changed = previews.filter(preview => preview.changed);
       return {
         changed: changed.length > 0,
-        uploadToken: changed.length ? this.#issue({ files: changed.map(preview => preview.record) }) : null,
+        uploadToken: changed.length ? issue(this.previews, { files: changed.map(preview => preview.record) }) : null,
         files: previews.map(preview => preview.shown)
       };
     });
@@ -517,10 +582,8 @@ export class FtpWorkspace {
   async upload(relative, token) {
     relative = safePath(relative, this.config.extra);
     return this.#withWrite(() => {
-      const preview = this.previews.get(token);
-      if (preview?.files) throw new UserError('This token is for several files; pass it to remote_upload_batch.');
-      if (!preview || preview.relative !== relative || preview.expires < Date.now()) throw new UserError('Run remote_preview_upload again; its token is missing or expired.');
-      this.previews.delete(token);
+      if (this.previews.get(token)?.files) throw new UserError('This token is for several files; pass it to remote_upload_batch.');
+      const preview = redeem(this.previews, token, relative, 'remote_preview_upload');
       return this.#commitUpload(relative, preview);
     });
   }
@@ -530,10 +593,8 @@ export class FtpWorkspace {
   // complete uploads and stay.
   async uploadBatch(token) {
     return this.#withWrite(async () => {
-      const batch = this.previews.get(token);
-      if (batch && !batch.files) throw new UserError('This token is for one file; pass it to remote_upload with its path.');
-      if (!batch || batch.expires < Date.now()) throw new UserError('Run remote_preview_upload_batch again; its token is missing or expired.');
-      this.previews.delete(token);
+      if (this.previews.has(token) && !this.previews.get(token).files) throw new UserError('This token is for one file; pass it to remote_upload with its path.');
+      const batch = redeem(this.previews, token, undefined, 'remote_preview_upload_batch');
       const uploaded = [];
       // Two files of a batch can share a directory that does not exist yet.
       // The first creates it, so the second no longer expects to.
@@ -563,10 +624,7 @@ export class FtpWorkspace {
     return this.withClient(async client => {
       const remote = await this.readRemote(client, relative);
       if (!remote) throw new UserError('Remote file does not exist.');
-      const token = randomUUID();
-      if (this.deletions.size >= 100) this.deletions.delete(this.deletions.keys().next().value);
-      this.deletions.set(token, { relative, ...remote, expires: Date.now() + 10 * 60_000 });
-      return { path: relative, ...remote, deleteToken: token };
+      return { path: relative, ...remote, deleteToken: issue(this.deletions, { relative, ...remote }) };
     });
   }
 
@@ -574,9 +632,7 @@ export class FtpWorkspace {
     if (!this.config.allowDelete) throw new UserError('Remote deletion is disabled; set REMOTE_ALLOW_DELETE=true to enable it.');
     relative = safePath(relative, this.config.extra);
     return this.#withWrite(() => {
-      const preview = this.deletions.get(token);
-      if (!preview || preview.relative !== relative || preview.expires < Date.now()) throw new UserError('Run remote_preview_delete again; its token is missing or expired.');
-      this.deletions.delete(token);
+      const preview = redeem(this.deletions, token, relative, 'remote_preview_delete');
       return this.withClient(async client => {
         // Delete only the version the preview showed. Another writer can
         // still change the file between this check and the deletion.
@@ -665,11 +721,11 @@ export class FtpWorkspace {
   // rename, so a private file such as a 0600 configuration stays private.
   // Without a target, the file is new: a transport that stages privately
   // names the mode the server gave it at first, and others leave the server's.
-  // An FTP listing already carries the permission bits, so the entries read
-  // during this upload answer without another LIST. Other transports, and
-  // listings without bits, ask the server.
+  // An FTP listing is the only place its permission bits appear, so the
+  // entries read during this upload answer without another LIST, also when
+  // they carry none. Other transports ask the server.
   async #setMode(client, relative, target, staged) {
-    const modeOf = async ({ relative, entry }) => client.modeFromListing?.(entry) ?? client.mode(relative);
+    const modeOf = async ({ relative, entry }) => client.modeFromListing ? client.modeFromListing(entry) : client.mode(relative);
     const mode = target ? await modeOf(target) : client.newFileMode?.(staged.relative) ?? null;
     if (mode === null || mode === await modeOf(staged)) return null;
     try { await client.chmod(staged.relative, mode); }
