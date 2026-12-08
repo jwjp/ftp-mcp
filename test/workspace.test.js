@@ -497,6 +497,48 @@ test('an acknowledged download of identical content reports unchanged and leaves
   assert.deepEqual(await fs.readdir(root), ['same.bin']);
 });
 
+test('a download refused for a differing local file reads the remote file only when the sizes match', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const files = new Map([['a.txt', Buffer.from('remote text')]]);
+  const sizes = new Map();
+  let reads = 0;
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => {
+    const client = fakeClient(files);
+    return {
+      ...client,
+      async list(dir) { return (await client.list(dir)).map(item => sizes.has(item.name) ? { ...item, size: sizes.get(item.name) } : item); },
+      async downloadTo(target, name) { reads++; return client.downloadTo(target, name); }
+    };
+  });
+  const local = path.join(root, 'a.txt');
+  const refusal = text => ({ message: `Local file differs. Its SHA-256 is ${hash(text)}; supply expectedLocalSha256 to replace it.` });
+  // Another size: the listing is enough.
+  await fs.writeFile(local, 'local');
+  await assert.rejects(workspace.download('a.txt'), refusal('local'));
+  await assert.rejects(workspace.download('a.txt', hash('something else')), refusal('local'));
+  assert.equal(reads, 0);
+  // The same size: only the contents can tell.
+  await fs.writeFile(local, 'local  text');
+  await assert.rejects(workspace.download('a.txt'), refusal('local  text'));
+  assert.equal(reads, 1);
+  await fs.writeFile(local, 'remote text');
+  assert.equal((await workspace.download('a.txt')).status, 'unchanged');
+  assert.equal(reads, 2);
+  // A listing without a usable size is not taken for a difference.
+  sizes.set('a.txt', NaN);
+  assert.equal((await workspace.download('a.txt')).status, 'unchanged');
+  assert.equal(reads, 3);
+  // A listing that is wrong costs one more call: with the hash, the file is
+  // read and found to be the same.
+  sizes.set('a.txt', 5);
+  await assert.rejects(workspace.download('a.txt'), refusal('remote text'));
+  assert.equal(reads, 3);
+  assert.deepEqual(await workspace.download('a.txt', hash('remote text')), { path: 'a.txt', status: 'unchanged', sha256: hash('remote text'), bytes: 11 });
+  assert.equal(await fs.readFile(local, 'utf8'), 'remote text');
+  assert.deepEqual(await fs.readdir(root), ['a.txt']);
+});
+
 test('upload reads the remote file only to verify the stage and to recheck before the rename', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
