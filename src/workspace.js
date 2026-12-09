@@ -187,9 +187,12 @@ export class FtpWorkspace {
   }
 
   // What the listing of its parent says about component `i` of a path, or
-  // null if it is not there.
+  // null if it is not there. A transport that can ask about one path does
+  // that; FTP has only the listing.
   async #component(client, parts, i) {
-    const found = (await client.list(parts.slice(0, i).join('/') || '.')).find(item => item.name === parts[i]);
+    const found = client.lookup
+      ? await client.lookup(parts.slice(0, i + 1).join('/'))
+      : (await client.list(parts.slice(0, i).join('/') || '.')).find(item => item.name === parts[i]);
     if (found?.type === FileType.SymbolicLink) throw new UserError('Remote symlink paths are not allowed.');
     return found ?? null;
   }
