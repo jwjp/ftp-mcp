@@ -111,6 +111,10 @@ async function verify() {
       assert.equal(await read(`${remote}/${relative}`), content, relative);
     }
     assert.deepEqual((await workspace.list(directory)).entries.map(entry => entry.name), ['fi le.txt']);
+    // remote_read gives the remote text and leaves the local copy as it is.
+    await fs.writeFile(`${local}/${relative}`, 'local only');
+    assert.equal((await workspace.read(relative)).text, 'two!', relative);
+    assert.equal(await read(`${local}/${relative}`), 'local only', relative);
   }
 
   // Symlinks are neither listed nor followed.
@@ -121,6 +125,8 @@ async function verify() {
     () => workspace.download('link.txt'),
     () => workspace.list('linkdir'),
     () => workspace.download('linkdir/hostname'),
+    () => workspace.read('link.txt'),
+    () => workspace.read('linkdir/hostname'),
     () => workspace.previewUpload('link.txt')
   ]) {
     await assert.rejects(attempt(), /Remote symlink paths are not allowed/);

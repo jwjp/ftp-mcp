@@ -5,7 +5,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import * as z from 'zod/v4';
 import { loadConfig } from './config.js';
 import { failureMessage, UserError } from './paths.js';
-import { COMPARE_HASH_LIMIT, COMPARE_TREE_DIRECTORIES, FtpWorkspace, LIST_LIMIT, UPLOAD_BATCH_LIMIT } from './workspace.js';
+import { COMPARE_HASH_LIMIT, COMPARE_TREE_DIRECTORIES, FtpWorkspace, LIST_LIMIT, READ_LIMIT_BYTES, UPLOAD_BATCH_LIMIT } from './workspace.js';
 
 export { failureMessage };
 
@@ -15,6 +15,13 @@ const relativeInput = z.string().max(4096);
 // structuredContent lets clients read fields without parsing text; the JSON
 // text stays for clients that read only content.
 function result(value) { return { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value }; }
+
+// A file's text goes in a block of its own, as it is: inside JSON every line
+// break and quote would be escaped, which costs the conversation more tokens
+// and makes the text harder to read. The other fields come first, as JSON.
+function readResult({ text, ...fields }) {
+  return { content: [{ type: 'text', text: JSON.stringify(fields) }, { type: 'text', text }], structuredContent: { ...fields, text } };
+}
 
 // Output schemas describe every field a tool returns. Optional fields stay
 // optional: the SDK turns a result that fails its schema into an error, and a
@@ -45,6 +52,12 @@ const compareOutput = z.object({
   truncated: z.boolean(),
   nextCursor: z.string().nullable(),
   hashLimited: z.boolean().optional()
+});
+const readOutput = z.object({
+  path: z.string(),
+  sha256,
+  bytes: z.number(),
+  text: z.string()
 });
 const downloadOutput = z.object({
   path: z.string(),
@@ -103,9 +116,9 @@ export function redact(text, secrets) {
   return secrets.filter(Boolean).reduce((value, secret) => value.split(secret).join('[redacted]'), String(text));
 }
 
-function tool(name, workspace, fn) {
+function tool(name, workspace, fn, format = result) {
   return async args => {
-    try { return result(await fn(args)); }
+    try { return format(await fn(args)); }
     catch (error) {
       // stderr is the MCP client's log, not the conversation. A message for
       // the user may wrap an unexpected error, whose text belongs there too.
@@ -124,7 +137,7 @@ function tool(name, workspace, fn) {
 
 export function createServer(workspace) {
   const server = new McpServer({ name: 'ftp-workspace-mcp', version }, {
-    instructions: 'Use relative paths beneath the configured roots. List or download only needed files; remote_compare shows which files in a directory differ. Call remote_preview_upload before remote_upload, or the _batch pair of tools for several files at once. '
+    instructions: 'Use relative paths beneath the configured roots. List or download only needed files; remote_compare shows which files in a directory differ, and remote_read shows the text of a remote file without touching the local copy. Call remote_preview_upload before remote_upload, or the _batch pair of tools for several files at once. '
       + (workspace.config?.allowDelete
         ? 'Delete a remote file only when the user asked for it: call remote_preview_delete, show the user the path, then call remote_delete. There is no recursive sync or directory deletion.'
         : 'There are no delete or recursive sync tools.')
@@ -141,6 +154,12 @@ export function createServer(workspace) {
     outputSchema: compareOutput,
     annotations: { readOnlyHint: true }
   }, tool('remote_compare', workspace, ({ path, cursor, hash, recursive }) => workspace.compare(path, cursor, hash, recursive)));
+  server.registerTool('remote_read', {
+    description: `Return the text of one remote file without writing anything locally, for example to see the remote version of a file whose local copy differs before merging the two. Only UTF-8 text up to ${READ_LIMIT_BYTES / 1024} KiB; a larger or binary file is refused, and remote_download handles it. The text is exact, with its line endings and any byte order mark. sha256 and bytes describe the remote file. Changes nothing.`,
+    inputSchema: z.object({ path: relativeInput }),
+    outputSchema: readOutput,
+    annotations: { readOnlyHint: true }
+  }, tool('remote_read', workspace, ({ path }) => workspace.read(path), readResult));
   server.registerTool('remote_download', {
     description: 'Download one remote file into the configured local root. An existing local file that differs is replaced only when its current SHA-256 is passed as expectedLocalSha256; without it the call is refused and names that hash. A listed remote size other than the local one counts as differing without reading the remote file.',
     inputSchema: z.object({ path: relativeInput, expectedLocalSha256: sha256.optional() }),

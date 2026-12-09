@@ -20,6 +20,10 @@ export const COMPARE_TREE_DIRECTORIES = 50;
 // Files one remote_preview_upload_batch may name. Each is read in full on
 // both sides, so the limit bounds how long one call can take.
 export const UPLOAD_BATCH_LIMIT = 20;
+// The most remote_read returns. A tool result goes into the conversation:
+// Claude Code warns above 10,000 tokens and stops at 25,000 by default, and
+// 64 KiB of code or of Korean text stays below that.
+export const READ_LIMIT_BYTES = 64 * 1024;
 // Local files whose sizes a compare asks for at the same time.
 const LOCAL_STAT_GROUP = 64;
 
@@ -426,17 +430,19 @@ export class FtpWorkspace {
     return entry;
   }
 
-  async #readRemote(client, relative, entry, destination) {
+  // destination: a local file handle to write to, or an array that collects
+  // the chunks. tooLarge: the error for more than limit bytes.
+  async #readRemote(client, relative, entry, destination, limit = this.config.maxBytes, tooLarge = 'Remote file exceeds REMOTE_MAX_FILE_BYTES.') {
     const hash = createHash('sha256');
     let bytes = 0;
-    const limit = this.config.maxBytes;
     const sink = new Writable({
       write(chunk, _encoding, callback) {
         bytes += chunk.length;
-        if (bytes > limit) return callback(new UserError('Remote file exceeds REMOTE_MAX_FILE_BYTES.'));
+        if (bytes > limit) return callback(new UserError(tooLarge));
         hash.update(chunk);
-        if (destination) writeAll(destination, chunk).then(() => callback(), callback);
-        else callback();
+        if (Array.isArray(destination)) destination.push(Buffer.from(chunk));
+        else if (destination) return writeAll(destination, chunk).then(() => callback(), callback);
+        callback();
       }
     });
     try { await client.downloadTo(sink, relative); }
@@ -654,6 +660,29 @@ export class FtpWorkspace {
 
   // Deletion is off unless REMOTE_ALLOW_DELETE is set. The preview hashes the
   // remote file, and the token deletes only that version of it.
+  // The text of one remote file, read without writing anything locally:
+  // the remote version to look at when the local file differs. Only UTF-8
+  // text within READ_LIMIT_BYTES; the text is exact, byte order mark and
+  // line endings included, so an edit made from it can be uploaded as is.
+  async read(relative) {
+    relative = safePath(relative, this.config.extra);
+    const limit = Math.min(READ_LIMIT_BYTES, this.config.maxBytes);
+    const tooLarge = `Remote file is larger than ${limit} bytes, the most remote_read returns; use remote_download.`;
+    return this.withClient(async client => {
+      const entry = await this.#remoteEntry(client, relative);
+      if (!entry) throw new UserError('Remote file does not exist.');
+      if (Number.isSafeInteger(entry.size) && entry.size > limit) throw new UserError(tooLarge);
+      const chunks = [];
+      const remote = await this.#readRemote(client, relative, entry, chunks, limit, tooLarge);
+      const data = Buffer.concat(chunks);
+      let text;
+      try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data); }
+      catch { text = null; }
+      if (text === null || text.includes(String.fromCharCode(0))) throw new UserError('Remote file is not UTF-8 text; use remote_download.');
+      return { path: relative, ...remote, text };
+    });
+  }
+
   async previewDelete(relative) {
     if (!this.config.allowDelete) throw new UserError('Remote deletion is disabled; set REMOTE_ALLOW_DELETE=true to enable it.');
     relative = safePath(relative, this.config.extra);
