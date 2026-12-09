@@ -117,6 +117,66 @@ async function verifyInterruptedUpload({ workspace, remote, local, config, own, 
   await fs.rm(`${local}/${name}`);
 }
 
+async function verifyUncertainRename({ workspace, remote, local, config, own, leftovers }) {
+  const name = 'uncertain.txt';
+  await fs.writeFile(`${remote}/${name}`, 'old version');
+  await fs.writeFile(`${local}/${name}`, 'new version');
+  own();
+
+  const faulted = new FtpWorkspace(config, () => {
+    const client = createTransport(config);
+    // Let the real server commit the rename, then simulate its success reply
+    // being lost at the client boundary and close the connection.
+    const lostReply = () => Object.assign(new Error('rename reply lost'), { code: 'ECONNRESET' });
+    if (config.protocol === 'sftp') {
+      const rename = client.client.posixRename.bind(client.client);
+      client.client.posixRename = async (from, to) => {
+        await rename(from, to);
+        client.client.client.destroy();
+        throw lostReply();
+      };
+    } else {
+      const send = client.client.send.bind(client.client);
+      client.client.send = async command => {
+        const reply = await send(command);
+        if (command === `RNTO ${name}`) {
+          client.client.close();
+          throw lostReply();
+        }
+        return reply;
+      };
+      // A server that refuses RNTO over an existing target uses a backup,
+      // then this second rename. Lose the reply after that rename instead.
+      const rename = client.client.rename.bind(client.client);
+      client.client.rename = async (from, to) => {
+        const reply = await rename(from, to);
+        if (to === name && path.posix.basename(from).startsWith('.mcp-upload-')) {
+          client.client.close();
+          throw lostReply();
+        }
+        return reply;
+      };
+    }
+    return client;
+  });
+
+  try {
+    const preview = await faulted.previewUpload(name);
+    await assert.rejects(faulted.upload(name, preview.uploadToken), /inspect uncertain\.txt.*before retrying/i);
+  } finally {
+    await faulted.close();
+  }
+  // The server did complete the rename. The error must tell the caller to
+  // inspect the target, rather than send the old token again.
+  assert.equal(await read(`${remote}/${name}`), 'new version');
+  assert.equal((await workspace.previewUpload(name)).changed, false);
+  const remains = await leftovers();
+  assert.deepEqual((await workspace.list('')).leftovers ?? [], remains);
+  for (const file of remains) await fs.rm(`${remote}/${file}`);
+  await fs.rm(`${remote}/${name}`);
+  await fs.rm(`${local}/${name}`);
+}
+
 async function verify() {
   const { workspace, remote, local, config, own, put, leftovers } = await open();
   const directories = ['sp ace', '한글', '-dash'];
@@ -219,9 +279,10 @@ async function verify() {
   await assert.rejects(fs.stat(`${remote}/obsolete.txt`), { code: 'ENOENT' });
 
   await verifyInterruptedUpload({ workspace, remote, local, config, own, put, leftovers });
+  await verifyUncertainRename({ workspace, remote, local, config, own, leftovers });
   assert.deepEqual(await leftovers(), []);
   await workspace.close();
 }
 
 await verify();
-console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, interrupted uploads, unusual names, symlinks, and deletion`);
+console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, interrupted uploads, uncertain renames, unusual names, symlinks, and deletion`);

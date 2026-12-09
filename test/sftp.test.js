@@ -62,6 +62,23 @@ test('SFTP rename timeout closes the connection and reports the uncertain result
   assert.equal(destroyed, 1);
 });
 
+test('SFTP connection loss during rename reports the uncertain target', async () => {
+  const lost = Object.assign(new Error('connection reset'), { code: 'ECONNRESET' });
+  let failure = lost;
+  const transport = new SftpTransport({}, {
+    async exists() { return 'd'; },
+    async posixRename() { throw failure; }
+  });
+  await transport.cd('/project');
+  await assert.rejects(transport.rename('stage', 'target', true), error => {
+    assert.match(error.message, /SFTP rename could not be confirmed; inspect target before retrying/);
+    assert.equal(error.cause, lost);
+    return true;
+  });
+  failure = Object.assign(new Error('server refused the rename'), { code: 4 });
+  await assert.rejects(transport.rename('stage', 'target', true), error => error === failure);
+});
+
 // Writes chunks to a get() target with a pause before each, as a slow server would.
 function trickle(target, chunks, pauseMs) {
   return new Promise((resolve, reject) => {
