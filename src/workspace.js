@@ -253,7 +253,10 @@ export class FtpWorkspace {
   }
 
   // Allowed entries of one local directory, or null if it does not exist.
-  async #localEntries(relative) {
+  // Reading the names is quick; the sizes are what takes time in a large
+  // directory. `sized` false leaves them out, for #localSizes to fill in
+  // for the names a caller goes on to use.
+  async #localEntries(relative, sized = true) {
     const directory = relative ? await localPath(this.config.localRoot, relative, this.config.extra) : await fs.realpath(this.config.localRoot);
     let dirents;
     try { dirents = await fs.readdir(directory, { withFileTypes: true }); }
@@ -263,17 +266,27 @@ export class FtpWorkspace {
       throw error;
     }
     // Symlinks and special files are never transferred, so they are not compared.
-    const kept = dirents.filter(dirent => (dirent.isFile() || dirent.isDirectory()) && !safeExcluded(relative, dirent.name, this.config.extra));
     const entries = new Map();
-    // A directory entry has no size, so each file is asked for its own. A
-    // group at a time is several times faster than one by one, and does not
-    // hold a request per file in memory, as asking for all at once would.
-    for (let start = 0; start < kept.length; start += LOCAL_STAT_GROUP) {
-      const group = kept.slice(start, start + LOCAL_STAT_GROUP);
-      const sizes = await Promise.all(group.map(async dirent => dirent.isFile() ? (await fs.lstat(path.join(directory, dirent.name))).size : null));
-      group.forEach((dirent, index) => entries.set(dirent.name, { type: dirent.isFile() ? 'file' : 'directory', size: sizes[index] }));
+    for (const dirent of dirents) {
+      if (!dirent.isFile() && !dirent.isDirectory()) continue;
+      if (safeExcluded(relative, dirent.name, this.config.extra)) continue;
+      entries.set(dirent.name, { type: dirent.isFile() ? 'file' : 'directory', size: null, directory });
     }
+    if (sized) await this.#localSizes(entries, entries.keys());
     return entries;
+  }
+
+  // Fill in the sizes of the named local files. A directory entry has no
+  // size, so each file is asked for its own. A group at a time is several
+  // times faster than one by one, and does not hold a request per file in
+  // memory, as asking for all at once would.
+  async #localSizes(entries, names) {
+    const files = [...names].map(name => [name, entries.get(name)]).filter(([, entry]) => entry?.type === 'file');
+    for (let start = 0; start < files.length; start += LOCAL_STAT_GROUP) {
+      await Promise.all(files.slice(start, start + LOCAL_STAT_GROUP).map(async ([name, entry]) => {
+        entry.size = (await fs.lstat(path.join(entry.directory, name))).size;
+      }));
+    }
   }
 
   // The entries of one remote directory that the tools may see, by name.
@@ -308,7 +321,10 @@ export class FtpWorkspace {
   // the path it stopped in front of, which the next call examines first.
   async compare(relative = '', cursor = '', hash = false, recursive = false) {
     relative = safePath(relative, this.config.extra, { allowRoot: true });
-    const local = await this.#localEntries(relative);
+    // One level deep, a page shows 200 names of a directory that may hold
+    // many more, and every page reads the directory again. Only the names
+    // on the page then need their sizes.
+    const local = await this.#localEntries(relative, recursive);
     return this.withClient(async client => {
       const found = relative ? await this.entry(client, relative) : { type: FileType.Directory };
       if (found && found.type !== FileType.Directory) throw new UserError('Remote path is not a directory.');
@@ -380,6 +396,7 @@ export class FtpWorkspace {
         const page = names.slice(0, LIST_LIMIT);
         truncated = names.length > LIST_LIMIT;
         nextCursor = truncated ? page.at(-1) : null;
+        if (local) await this.#localSizes(local, page);
         for (const name of page) {
           const entry = this.#status(name, local?.get(name), remote?.get(name));
           await settle(entry, relative ? `${relative}/${name}` : name);
