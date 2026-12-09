@@ -93,6 +93,21 @@ async function verify() {
   assert.equal(await read(`${remote}/target.txt`), 'new content');
   assert.equal(await modeOf(`${remote}/target.txt`), 0o600);
 
+  // Another writer changes the target after the preview without changing its
+  // size. The upload must detect the new content before replacing the target.
+  await fs.writeFile(`${local}/target.txt`, 'local edit?');
+  const stale = await workspace.previewUpload('target.txt');
+  await fs.writeFile(`${remote}/target.txt`, 'other data!');
+  await assert.rejects(
+    workspace.upload('target.txt', stale.uploadToken),
+    /Remote file changed during upload/
+  );
+  assert.equal(await read(`${remote}/target.txt`), 'other data!');
+  assert.deepEqual(await leftovers(), []);
+  assert.equal((await put('target.txt')).status, 'uploaded');
+  assert.equal(await read(`${remote}/target.txt`), 'local edit?');
+  assert.equal(await modeOf(`${remote}/target.txt`), 0o600);
+
   // A new file gets the mode the server's umask allows, as it would from
   // any other client, and not the private mode it was staged with.
   await fs.mkdir(`${local}/new/deep`, { recursive: true });
