@@ -409,6 +409,12 @@ export class SftpTransport {
       if (replace && (error?.code === 8 || error?.message === 'Server does not support this extended request')) {
         throw new UserError('SFTP server lacks posix-rename@openssh.com support required to replace an existing file.');
       }
+      // A protocol status code is a definite server refusal. A connection
+      // error may instead mean the server completed the rename but its reply
+      // never reached us, so the caller must inspect the target before retrying.
+      if (typeof error?.code !== 'number') {
+        throw new UserError(`SFTP rename could not be confirmed; inspect ${to} before retrying because it may have completed.`, { cause: error });
+      }
       throw error;
     }
     return null;

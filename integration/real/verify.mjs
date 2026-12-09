@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { loadConfig } from '../../src/config.js';
 import { createTransport } from '../../src/transports.js';
 import { FtpWorkspace } from '../../src/workspace.js';
@@ -49,6 +49,132 @@ async function open() {
       return (await fs.readdir(remote, { recursive: true })).filter(name => path.basename(name).startsWith('.mcp-'));
     }
   };
+}
+
+async function verifyInterruptedUpload({ workspace, remote, local, config, own, put, leftovers }) {
+  const name = 'interrupted.txt';
+  const original = 'keep original';
+  const replacement = Buffer.alloc(1024 * 1024, 65);
+  await fs.writeFile(`${remote}/${name}`, original);
+  await fs.writeFile(`${local}/${name}`, replacement);
+  own();
+
+  let interrupted = false;
+  const faulted = new FtpWorkspace(config, () => {
+    const client = createTransport(config);
+    const upload = client.uploadFrom.bind(client);
+    client.uploadFrom = async (source, staged) => {
+      // Keep the transfer in progress long enough to close its real network
+      // connection after the server has written the first chunk.
+      const paced = new Transform({
+        transform(chunk, _encoding, callback) {
+          setTimeout(() => callback(null, chunk), 25);
+        }
+      });
+      const transfer = upload(source.pipe(paced), staged).then(
+        () => ({ error: null }), error => ({ error })
+      );
+      try {
+        let written = false;
+        for (let attempt = 0; attempt < 200; attempt++) {
+          const stat = await fs.stat(`${remote}/${staged}`).catch(error => {
+            if (error.code === 'ENOENT') return null;
+            throw error;
+          });
+          if (stat?.size > 0) { written = true; break; }
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(written, true, 'the server must receive a partial staged upload');
+        interrupted = true;
+        if (config.protocol === 'sftp') client.client.client.destroy();
+        else client.client.close();
+        const { error } = await transfer;
+        if (error) throw error;
+        assert.fail('an interrupted transfer must not succeed');
+      } finally {
+        paced.destroy();
+      }
+    };
+    return client;
+  });
+
+  try {
+    const preview = await faulted.previewUpload(name);
+    await assert.rejects(faulted.upload(name, preview.uploadToken), /Temporary remote file may remain/);
+  } finally {
+    await faulted.close();
+  }
+  assert.equal(interrupted, true);
+  assert.equal(await read(`${remote}/${name}`), original);
+  const remains = await leftovers();
+  assert.equal(remains.length, 1, 'an interrupted upload should leave one staged file');
+  assert.deepEqual((await workspace.list('')).leftovers ?? [], remains);
+  for (const file of remains) await fs.rm(`${remote}/${file}`);
+
+  assert.equal((await put(name)).status, 'uploaded');
+  assert.deepEqual(await fs.readFile(`${remote}/${name}`), replacement);
+  await fs.rm(`${remote}/${name}`);
+  await fs.rm(`${local}/${name}`);
+}
+
+async function verifyUncertainRename({ workspace, remote, local, config, own, leftovers }) {
+  const name = 'uncertain.txt';
+  await fs.writeFile(`${remote}/${name}`, 'old version');
+  await fs.writeFile(`${local}/${name}`, 'new version');
+  own();
+
+  const faulted = new FtpWorkspace(config, () => {
+    const client = createTransport(config);
+    // Let the real server commit the rename, then simulate its success reply
+    // being lost at the client boundary and close the connection.
+    const lostReply = () => Object.assign(new Error('rename reply lost'), { code: 'ECONNRESET' });
+    if (config.protocol === 'sftp') {
+      const rename = client.client.posixRename.bind(client.client);
+      client.client.posixRename = async (from, to) => {
+        await rename(from, to);
+        client.client.client.destroy();
+        throw lostReply();
+      };
+    } else {
+      const send = client.client.send.bind(client.client);
+      client.client.send = async command => {
+        const reply = await send(command);
+        if (command === `RNTO ${name}`) {
+          client.client.close();
+          throw lostReply();
+        }
+        return reply;
+      };
+      // A server that refuses RNTO over an existing target uses a backup,
+      // then this second rename. Lose the reply after that rename instead.
+      const rename = client.client.rename.bind(client.client);
+      client.client.rename = async (from, to) => {
+        const reply = await rename(from, to);
+        if (to === name && path.posix.basename(from).startsWith('.mcp-upload-')) {
+          client.client.close();
+          throw lostReply();
+        }
+        return reply;
+      };
+    }
+    return client;
+  });
+
+  try {
+    const preview = await faulted.previewUpload(name);
+    await assert.rejects(faulted.upload(name, preview.uploadToken), /inspect uncertain\.txt.*before retrying/i);
+  } finally {
+    await faulted.close();
+  }
+  // The server did complete the rename. The error must tell the caller to
+  // inspect the target, rather than send the old token again.
+  assert.equal(await read(`${remote}/${name}`), 'new version');
+  assert.equal((await workspace.previewUpload(name)).changed, false);
+  const remains = await leftovers();
+  assert.deepEqual((await workspace.list('')).leftovers ?? [], remains);
+  for (const file of remains) await fs.rm(`${remote}/${file}`);
+  await fs.rm(`${remote}/${name}`);
+  await fs.rm(`${local}/${name}`);
 }
 
 async function verify() {
@@ -91,6 +217,21 @@ async function verify() {
   assert.equal(replaced.status, 'uploaded');
   assert.equal(replaced.warning, undefined);
   assert.equal(await read(`${remote}/target.txt`), 'new content');
+  assert.equal(await modeOf(`${remote}/target.txt`), 0o600);
+
+  // Another writer changes the target after the preview without changing its
+  // size. The upload must detect the new content before replacing the target.
+  await fs.writeFile(`${local}/target.txt`, 'local edit?');
+  const stale = await workspace.previewUpload('target.txt');
+  await fs.writeFile(`${remote}/target.txt`, 'other data!');
+  await assert.rejects(
+    workspace.upload('target.txt', stale.uploadToken),
+    /Remote file changed during upload/
+  );
+  assert.equal(await read(`${remote}/target.txt`), 'other data!');
+  assert.deepEqual(await leftovers(), []);
+  assert.equal((await put('target.txt')).status, 'uploaded');
+  assert.equal(await read(`${remote}/target.txt`), 'local edit?');
   assert.equal(await modeOf(`${remote}/target.txt`), 0o600);
 
   // A new file gets the mode the server's umask allows, as it would from
@@ -137,9 +278,11 @@ async function verify() {
   assert.equal((await workspace.delete('obsolete.txt', deletion.deleteToken)).status, 'deleted');
   await assert.rejects(fs.stat(`${remote}/obsolete.txt`), { code: 'ENOENT' });
 
+  await verifyInterruptedUpload({ workspace, remote, local, config, own, put, leftovers });
+  await verifyUncertainRename({ workspace, remote, local, config, own, leftovers });
   assert.deepEqual(await leftovers(), []);
   await workspace.close();
 }
 
 await verify();
-console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, new files, unusual names, symlinks, and deletion`);
+console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, interrupted uploads, uncertain renames, unusual names, symlinks, and deletion`);
