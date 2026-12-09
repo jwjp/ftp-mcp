@@ -243,6 +243,6 @@ Use `FTPD=proftpd-core` for ProFTPD. For `FTPD=pure-ftpd`, add `--cap-add=SYS_NI
 
 To test an npm tarball locally, run `npm pack` and pass the printed filename to `python integration/run.py --package <filename>`. The integration suite installs the tarball in a temporary directory and starts the installed `ftp-workspace-mcp` command.
 
-To release, bump the version in `package.json` and `package-lock.json` through a pull request, then publish a GitHub release tagged `v<version>` on the merge commit. The `Publish` workflow checks the tag, runs the tests, and verifies transfers through the installed CLI. It publishes the verified tarball through npm trusted publishing.
+To release, bump the version in `package.json`, `package-lock.json`, and `server.json` (`version` and `packages[0].version`) through a pull request, then publish a GitHub release tagged `v<version>` on the merge commit. The `Publish` workflow checks the tag, runs the tests, and verifies transfers through the installed CLI. It publishes the verified tarball through npm trusted publishing.
 
 Test against your own server before relying on a production upload. Contributions are welcome under the MIT license.

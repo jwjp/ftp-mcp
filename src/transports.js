@@ -58,7 +58,40 @@ function sftpAccessError(error, config, presented) {
   return error;
 }
 
+// What an MLST reply says about one path, in the shape of a listing entry,
+// or null when it does not settle the question. Only a plain file or
+// directory is taken from it: a link, a type spelled some other way, or a
+// file without its size or permission bits is left to the listing, which
+// the rest of the workspace already relies on for those.
+export function mlstEntry(message, name) {
+  // RFC 3659: the entry line starts with a space, then facts, each ending
+  // in ";", then a space and the path. A fact's value cannot hold ";", so
+  // the first "; " ends the facts, whatever the path contains.
+  const line = String(message ?? '').split(/\r?\n/u).find(item => item.startsWith(' '));
+  const end = line?.indexOf('; ') ?? -1;
+  if (end < 0) return null;
+  const facts = new Map();
+  for (const fact of line.slice(1, end).split(';')) {
+    const split = fact.indexOf('=');
+    const key = fact.slice(0, split).toLowerCase();
+    if (split > 0 && !facts.has(key)) facts.set(key, fact.slice(split + 1));
+  }
+  const type = facts.get('type')?.toLowerCase();
+  const mode = facts.get('unix.mode');
+  if (!/^[0-7]{3,4}$/u.test(mode ?? '')) return null;
+  const bits = parseInt(mode, 8);
+  const permissions = { user: (bits >> 6) & 7, group: (bits >> 3) & 7, world: bits & 7 };
+  const modify = facts.get('modify')?.match(/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)/u);
+  const modifiedAt = modify ? new Date(Date.UTC(modify[1], modify[2] - 1, modify[3], modify[4], modify[5], modify[6])) : undefined;
+  if (type === 'dir' || type === 'cdir') return { name, type: FileType.Directory, size: NaN, modifiedAt, permissions };
+  if (type !== 'file' || !/^\d+$/u.test(facts.get('size') ?? '')) return null;
+  return { name, type: FileType.File, size: Number(facts.get('size')), modifiedAt, permissions };
+}
+
 export class FtpTransport {
+  // False once the server said it does not know MLST.
+  #mlst = true;
+
   constructor(config, client = new FtpClient(30_000)) {
     this.config = config;
     this.client = client;
@@ -90,6 +123,27 @@ export class FtpTransport {
     finally { clearTimeout(timer); }
   }
   async list(relative) { return this.client.list(relative); }
+  // What a listing would say about one path. MLST asks over the control
+  // connection alone, in one round trip; a LIST opens a data connection
+  // and brings every other entry of the directory with it. A server without
+  // MLST, a refusal, or an answer that does not settle the question leaves
+  // it to the listing, as before.
+  async lookup(relative) {
+    const name = path.posix.basename(relative);
+    if (this.#mlst) {
+      try {
+        const found = mlstEntry((await this.client.send(`MLST ${relative}`))?.message, name);
+        if (found) return found;
+      } catch (error) {
+        // A reply from the server leaves the connection usable. Anything
+        // else, such as a closed connection, is not the lookup's to settle.
+        if (typeof error?.code !== 'number') throw error;
+        // 500: unknown command. 502: not implemented.
+        if (error.code === 500 || error.code === 502) this.#mlst = false;
+      }
+    }
+    return (await this.client.list(path.posix.dirname(relative))).find(item => item.name === name) ?? null;
+  }
   async downloadTo(local, relative) { await this.client.downloadTo(local, relative); }
   async uploadFrom(source, relative) { await this.client.uploadFrom(source, relative); }
   async rename(from, to, replace) {

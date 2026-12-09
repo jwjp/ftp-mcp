@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { FtpTransport } from '../src/transports.js';
+import { FileType } from 'basic-ftp';
+import { FtpTransport, mlstEntry } from '../src/transports.js';
 
 // basic-ftp sends a rename as RNFR and RNTO. The transport sends the two
 // itself when it replaces a file, so give a fake both: RNFR finds the source
@@ -167,4 +168,55 @@ test('FTP login and certificate failures say what to check', async () => {
   // Anything else keeps its generic handling.
   const refused = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
   await assert.rejects(failing(refused).access(), error => error === refused);
+});
+
+test('an MLST reply is taken only for a plain file or directory with its mode', () => {
+  const reply = facts => `250- Listing\r\n ${facts}\r\n250 End`;
+  // ProFTPD names the absolute path; Pure-FTPd the name it was asked.
+  assert.deepEqual(mlstEntry(reply('modify=20261209034759;size=5;type=file;unique=7FU;UNIX.mode=0640;UNIX.owner=1001; /home/fixture/site/a.txt'), 'a.txt'), {
+    name: 'a.txt', type: FileType.File, size: 5, modifiedAt: new Date(Date.UTC(2026, 11, 9, 3, 47, 59)), permissions: { user: 6, group: 4, world: 0 }
+  });
+  assert.equal(mlstEntry(reply('type=dir;sizd=4096;modify=20261209034809;UNIX.mode=0755; dir'), 'dir').type, FileType.Directory);
+  assert.equal(mlstEntry(reply('TYPE=File;Size=7;UNIX.MODE=644; a.txt'), 'a.txt').size, 7);
+  // Links, in the spellings of ProFTPD and Pure-FTPd, go to the listing.
+  for (const type of ['OS.unix=symlink', 'OS.unix=slink:', 'OS.unix=slink:/etc/hostname']) {
+    assert.equal(mlstEntry(reply(`type=${type};size=13;UNIX.mode=0777; link.txt`), 'link.txt'), null);
+  }
+  // So does an answer that lacks what a listing would have given.
+  assert.equal(mlstEntry(reply('type=file;size=5; a.txt'), 'a.txt'), null);
+  assert.equal(mlstEntry(reply('type=file;UNIX.mode=0644; a.txt'), 'a.txt'), null);
+  assert.equal(mlstEntry(reply('size=5;UNIX.mode=0644; a.txt'), 'a.txt'), null);
+  assert.equal(mlstEntry('250 End', 'a.txt'), null);
+  assert.equal(mlstEntry(undefined, 'a.txt'), null);
+  // A path that looks like facts cannot change the type the facts gave.
+  assert.equal(mlstEntry(reply('type=OS.unix=symlink;size=4;UNIX.mode=0777; evil; type=file;size=4;UNIX.mode=0644;'), 'evil'), null);
+});
+
+test('an FTP lookup falls back to the listing when MLST does not settle it', async () => {
+  const sent = [];
+  let answer;
+  const listing = [{ name: 'a.txt', type: FileType.File, size: 3 }, { name: 'link.txt', type: FileType.SymbolicLink, size: 9 }];
+  const client = {
+    async send(command) { sent.push(command); return answer(command); },
+    async list(dir) { sent.push(`LIST ${dir}`); return listing; }
+  };
+  const transport = new FtpTransport({}, client);
+  const refuse = code => () => { throw Object.assign(new Error(`${code} refused`), { code }); };
+  // Missing, or refused for this path: the listing decides.
+  answer = refuse(550);
+  assert.equal(await transport.lookup('site/missing.txt'), null);
+  assert.equal((await transport.lookup('site/a.txt')).size, 3);
+  // A link reported as such by MLST is taken from the listing, which says so.
+  answer = () => ({ message: '250-\r\n type=OS.unix=symlink;size=9;UNIX.mode=0777; link.txt\r\n250 End' });
+  assert.equal((await transport.lookup('link.txt')).type, FileType.SymbolicLink);
+  assert.deepEqual(sent, ['MLST site/missing.txt', 'LIST site', 'MLST site/a.txt', 'LIST site', 'MLST link.txt', 'LIST .']);
+  // A server that does not know the command is not asked again.
+  sent.length = 0;
+  answer = refuse(500);
+  await transport.lookup('a.txt');
+  await transport.lookup('a.txt');
+  assert.deepEqual(sent, ['MLST a.txt', 'LIST .', 'LIST .']);
+  // A failure that is not the server's reply is not the lookup's to hide.
+  const broken = new FtpTransport({}, { async send() { throw new Error('Client is closed'); }, async list() { throw new Error('must not list'); } });
+  await assert.rejects(broken.lookup('a.txt'), /Client is closed/);
 });
