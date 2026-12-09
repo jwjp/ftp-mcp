@@ -256,6 +256,64 @@ test('download enforces the byte cap even when the remote listing understates si
   assert.deepEqual(await fs.readdir(root), ['too-big.txt']);
 });
 
+test('read returns a remote file exactly and leaves the local copy alone', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const text = '﻿<?php\r\n// 한글 주석\r\n$a = "x";\n';
+  const files = new Map([
+    ['site/a.php', Buffer.from(text)], ['site/empty.txt', Buffer.alloc(0)],
+    ['site/zero.bin', Buffer.from('ab\0cd')], ['site/latin1.txt', Buffer.from([0x63, 0x61, 0x66, 0xe9])],
+    ['.env', Buffer.from('SECRET=1')]
+  ]);
+  await fs.mkdir(path.join(root, 'site'));
+  await fs.writeFile(path.join(root, 'site', 'a.php'), 'local edit');
+  const fake = fakeClient(files);
+  let downloads = 0;
+  const download = fake.downloadTo;
+  fake.downloadTo = (...args) => { downloads++; return download(...args); };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fake);
+  const read = await workspace.read('site/a.php');
+  assert.deepEqual(read, { path: 'site/a.php', sha256: hash(text), bytes: Buffer.byteLength(text), text });
+  assert.equal(await fs.readFile(path.join(root, 'site', 'a.php'), 'utf8'), 'local edit');
+  assert.deepEqual(await fs.readdir(path.join(root, 'site')), ['a.php']);
+  assert.deepEqual(await workspace.read('site/empty.txt'), { path: 'site/empty.txt', sha256: hash(''), bytes: 0, text: '' });
+  downloads = 0;
+  await assert.rejects(workspace.read('site/zero.bin'), /not UTF-8 text; use remote_download/);
+  await assert.rejects(workspace.read('site/latin1.txt'), /not UTF-8 text/);
+  await assert.rejects(workspace.read('site/missing.txt'), /does not exist/);
+  await assert.rejects(workspace.read('site'), /not a regular file/);
+  await assert.rejects(workspace.read('.env'), /excluded/);
+  await assert.rejects(workspace.read('../a.php'), /parent/);
+  assert.equal(downloads, 2, 'only the two files that were there to read');
+});
+
+test('read refuses a file over its limit, from the listing or while reading', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const { READ_LIMIT_BYTES } = await import('../src/workspace.js');
+  const files = new Map([['big.txt', Buffer.alloc(READ_LIMIT_BYTES + 1, 'a')], ['fits.txt', Buffer.alloc(READ_LIMIT_BYTES, 'a')]]);
+  const fake = fakeClient(files);
+  let downloads = 0;
+  const download = fake.downloadTo;
+  fake.downloadTo = (...args) => { downloads++; return download(...args); };
+  const config = { remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 * 1024 };
+  const workspace = new FtpWorkspace(config, () => fake);
+  assert.equal((await workspace.read('fits.txt')).bytes, READ_LIMIT_BYTES);
+  // A listed size over the limit refuses without a transfer.
+  downloads = 0;
+  await assert.rejects(workspace.read('big.txt'), new RegExp(`larger than ${READ_LIMIT_BYTES} bytes.*remote_download`));
+  assert.equal(downloads, 0);
+  // A listing without sizes, or one that understates, is caught while reading.
+  const listed = fake.list;
+  fake.list = async dir => (await listed(dir)).map(item => ({ ...item, size: NaN }));
+  await assert.rejects(workspace.read('big.txt'), /larger than/);
+  // A smaller REMOTE_MAX_FILE_BYTES is the limit then.
+  fake.list = listed;
+  await assert.rejects(new FtpWorkspace({ ...config, maxBytes: 100 }, () => fake).read('fits.txt'), /REMOTE_MAX_FILE_BYTES/);
+  fake.list = async dir => (await listed(dir)).map(item => ({ ...item, size: 1 }));
+  await assert.rejects(new FtpWorkspace({ ...config, maxBytes: 100 }, () => fake).read('fits.txt'), /larger than 100 bytes/);
+});
+
 test('streamed upload rejects a local file that grows past the limit after its initial check', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

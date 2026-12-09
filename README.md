@@ -1,6 +1,6 @@
 # FTP Workspace MCP
 
-A local stdio MCP server for AI coding work on projects reachable through **FTP or SFTP**. Explicit and implicit FTPS are also supported. It works with any project language or framework and exposes seven file-level tools: `remote_list`, `remote_compare`, `remote_download`, `remote_preview_upload`, `remote_upload`, and the pair `remote_preview_upload_batch` and `remote_upload_batch` for several files at once. Two more, `remote_preview_delete` and `remote_delete`, appear only when `REMOTE_ALLOW_DELETE=true`.
+A local stdio MCP server for AI coding work on projects reachable through **FTP or SFTP**. Explicit and implicit FTPS are also supported. It works with any project language or framework and exposes eight file-level tools: `remote_list`, `remote_compare`, `remote_read`, `remote_download`, `remote_preview_upload`, `remote_upload`, and the pair `remote_preview_upload_batch` and `remote_upload_batch` for several files at once. Two more, `remote_preview_delete` and `remote_delete`, appear only when `REMOTE_ALLOW_DELETE=true`.
 
 The server has no recursive sync, directory deletion, or shell execution tool. Deleting single files is off by default. In version 0.2, the tool names changed from `ftp_*` to `remote_*` to reflect SFTP support.
 
@@ -126,13 +126,15 @@ Replace the script path and set the required variables locally before starting C
 
 1. `remote_list({"path":""})`, then list only relevant subdirectories. Each page returns up to 200 allowed entries sorted by name, with case-sensitive ordering. When `truncated` is `true`, pass `nextCursor` as `cursor` with the same `path` to get the next page. Each page reads the current directory, so files added or renamed at or before the cursor may be missed.
 2. `remote_download({"path":"src/example.php"})`. If a local copy differs, the tool returns its SHA-256; compare it before replacing it with `expectedLocalSha256`. When the server lists another size than the local file has, the tool takes them as differing without reading the remote file; otherwise it reads the file and compares the contents.
+
+   To see the remote version without replacing the local file, for example when both were changed, call `remote_read({"path":"src/example.php"})`. It returns the file's text exactly, with its line endings and any byte order mark, and its `sha256` and `bytes`, and writes nothing locally. It reads only UTF-8 text up to 64 KiB, or `REMOTE_MAX_FILE_BYTES` if that is smaller, so the text fits in one tool result; a larger or binary file is refused, and `remote_download` handles it. The text goes into the conversation, so read only files you would also open locally.
 3. Edit and test locally.
 4. `remote_preview_upload({"path":"src/example.php"})`. Review the path and both hashes. It returns an `uploadToken` when content differs. `createDirectories` lists remote parent directories that do not exist yet; the upload creates them.
 5. `remote_upload({"path":"src/example.php","uploadToken":"..."})` within ten minutes. A changed local or remote file invalidates the preview, and so does a listed directory that someone else created in the meantime. The result lists any `createdDirectories`.
 
 For several files, `remote_preview_upload_batch({"paths":["src/a.php","src/b.php"]})` previews up to 20 named files and returns one `uploadToken` for those that differ, and `remote_upload_batch({"uploadToken":"..."})` uploads them one after another. Each file is checked and verified exactly as a single upload is. The batch stops at the first file that fails: the error names the files uploaded before it, the reason, and the files not attempted, and carries the same as structured content (`status` is `stopped`, with `files`, `failed`, and `notAttempted`). The files already uploaded stay uploaded, so a batch is not all-or-nothing. Files are always named one by one; there is no directory sync.
 
-Each tool declares an output schema and returns its result as `structuredContent`, with the same JSON in a text block for clients that read only text. A listed `size` is `null` when the server's listing gives none.
+Each tool declares an output schema and returns its result as `structuredContent`, with the same JSON in a text block for clients that read only text. `remote_read` puts the file's text in a second text block of its own, unescaped, after the JSON of its other fields. A listed `size` is `null` when the server's listing gives none.
 
 ### Comparing a directory
 

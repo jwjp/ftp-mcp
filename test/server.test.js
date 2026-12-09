@@ -42,6 +42,32 @@ test('server.json matches package.json and lists every documented variable', asy
   assert.deepEqual(npm.environmentVariables.map(variable => variable.name).sort(), documented.sort());
 });
 
+test('remote_read puts the text in a block of its own, unescaped', async () => {
+  const { Client, InMemoryTransport } = await import('@modelcontextprotocol/client');
+  const { createServer } = await import('../src/server.js');
+  const text = 'line "one"\r\nline two\n';
+  const read = { path: 'a.php', sha256: 'a'.repeat(64), bytes: 22, text };
+  const server = createServer({ config: {}, async read(path) { assert.equal(path, 'a.php'); return read; } });
+  const [near, far] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'ftp-workspace-test', version: '1.0.0' });
+  await Promise.all([server.connect(far), client.connect(near)]);
+  try {
+    const answer = await client.callTool({ name: 'remote_read', arguments: { path: 'a.php' } });
+    assert.equal(answer.isError, undefined);
+    assert.deepEqual(answer.content, [
+      { type: 'text', text: JSON.stringify({ path: 'a.php', sha256: 'a'.repeat(64), bytes: 22 }) },
+      { type: 'text', text }
+    ]);
+    assert.deepEqual(answer.structuredContent, read);
+    const tool = (await client.listTools()).tools.find(item => item.name === 'remote_read');
+    assert.equal(tool.annotations.readOnlyHint, true);
+    assert.deepEqual(tool.outputSchema.required.sort(), ['bytes', 'path', 'sha256', 'text']);
+    assert.match(client.getInstructions(), /remote_read/);
+  } finally {
+    await client.close();
+  }
+});
+
 test('a batch that stopped is an error result that also carries its fields', async () => {
   const { Client, InMemoryTransport } = await import('@modelcontextprotocol/client');
   const { createServer } = await import('../src/server.js');
