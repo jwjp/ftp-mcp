@@ -10,6 +10,7 @@
 //              (default 644).
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
@@ -113,6 +114,51 @@ async function verifyInterruptedUpload({ workspace, remote, local, config, own, 
 
   assert.equal((await put(name)).status, 'uploaded');
   assert.deepEqual(await fs.readFile(`${remote}/${name}`), replacement);
+  await fs.rm(`${remote}/${name}`);
+  await fs.rm(`${local}/${name}`);
+}
+
+async function verifyInterruptedDownload({ workspace, remote, local, config, own }) {
+  const name = 'download-interrupted.bin';
+  const original = 'keep local';
+  const replacement = Buffer.alloc(8 * 1024 * 1024, 66);
+  const expectedLocalSha256 = createHash('sha256').update(original).digest('hex');
+  await fs.writeFile(`${remote}/${name}`, replacement);
+  await fs.writeFile(`${local}/${name}`, original);
+  own();
+
+  let interrupted = false;
+  const faulted = new FtpWorkspace(config, () => {
+    const client = createTransport(config);
+    const download = client.downloadTo.bind(client);
+    client.downloadTo = (target, relative) => {
+      // The workspace's sink calls back only after it writes a chunk to the
+      // local temporary file. Close the real connection at that point.
+      const write = target._write.bind(target);
+      target._write = (chunk, encoding, callback) => write(chunk, encoding, error => {
+        if (!error && !interrupted) {
+          interrupted = true;
+          if (config.protocol === 'sftp') client.client.client.destroy();
+          else client.client.close();
+        }
+        callback(error);
+      });
+      return download(target, relative);
+    };
+    return client;
+  });
+
+  try {
+    await assert.rejects(faulted.download(name, expectedLocalSha256));
+  } finally {
+    await faulted.close();
+  }
+  assert.equal(interrupted, true, 'the connection must close after a downloaded chunk');
+  assert.equal(await read(`${local}/${name}`), original);
+  assert.deepEqual((await fs.readdir(local)).filter(file => file.startsWith('.mcp-download-')), []);
+
+  assert.equal((await workspace.download(name, expectedLocalSha256)).status, 'downloaded');
+  assert.deepEqual(await fs.readFile(`${local}/${name}`), replacement);
   await fs.rm(`${remote}/${name}`);
   await fs.rm(`${local}/${name}`);
 }
@@ -279,10 +325,11 @@ async function verify() {
   await assert.rejects(fs.stat(`${remote}/obsolete.txt`), { code: 'ENOENT' });
 
   await verifyInterruptedUpload({ workspace, remote, local, config, own, put, leftovers });
+  await verifyInterruptedDownload({ workspace, remote, local, config, own });
   await verifyUncertainRename({ workspace, remote, local, config, own, leftovers });
   assert.deepEqual(await leftovers(), []);
   await workspace.close();
 }
 
 await verify();
-console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, interrupted uploads, uncertain renames, unusual names, symlinks, and deletion`);
+console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, interrupted transfers, uncertain renames, unusual names, symlinks, and deletion`);
