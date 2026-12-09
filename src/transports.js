@@ -261,6 +261,28 @@ export class SftpTransport {
       modifiedAt: item.modifyTime ? new Date(item.modifyTime) : undefined
     }));
   }
+  // What a listing would say about one path, asked of the server directly.
+  // A listing of its directory answers the same, but brings every other
+  // entry with it, and a file is looked up several times per upload. Null
+  // if nothing has that name. The link itself is reported, not its target.
+  async lookup(relative) {
+    let attributes;
+    try { attributes = await this.#run('lookup', () => this.#request('lstat', this.remote(relative))); }
+    catch (error) {
+      // SSH_FX_NO_SUCH_FILE.
+      if (error?.code === 2) return null;
+      // A server may answer a missing name with a general failure. The
+      // listing tells that apart from a real one, which it repeats.
+      const name = path.posix.basename(relative);
+      return (await this.list(path.posix.dirname(relative))).find(item => item.name === name) ?? null;
+    }
+    return {
+      name: path.posix.basename(relative),
+      type: attributes.isDirectory() ? FileType.Directory : attributes.isFile() ? FileType.File : FileType.SymbolicLink,
+      size: attributes.size,
+      modifiedAt: attributes.mtime ? new Date(attributes.mtime * 1000) : undefined
+    };
+  }
   async downloadTo(local, relative) {
     let counted;
     try {

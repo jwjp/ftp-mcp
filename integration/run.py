@@ -147,6 +147,8 @@ class SftpFiles(ssh.SFTPServerInterface):
             raise PermissionError("Path outside fixture")
         return result
 
+    # A missing name ends in a general failure here, not "no such file", as
+    # a careless server answers. The client then decides from a listing.
     def lstat(self, name):
         return ssh.SFTPAttributes.from_stat(self.file(name).lstat())
 

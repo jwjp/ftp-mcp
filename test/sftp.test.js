@@ -7,6 +7,7 @@ import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
+import { FileType } from 'basic-ftp';
 import { loadConfig } from '../src/config.js';
 import { UserError } from '../src/paths.js';
 import { SftpTransport } from '../src/transports.js';
@@ -192,7 +193,11 @@ test('SFTP transport verifies host key and supports single-file workflow', async
     async exists(remote) { return remote === '/project' ? 'd' : false; },
     async cwd() { return '/project'; },
     async list(dir) {
-      const prefix = `${dir.replace(/\/$/u, '')}/`;
+      listings.push(dir);
+      return this.entries(dir);
+    },
+    async entries(dir) {
+      const prefix =`${dir.replace(/\/$/u, '')}/`;
       const names = new Map();
       for (const [name, data] of files) {
         if (!name.startsWith(prefix)) continue;
@@ -219,6 +224,15 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   const chmods = [];
   // The server's umask is 002, so it creates files group-writable.
   const raw = rawFiles(modes, 0o002);
+  // One path, as a listing of its directory would show it.
+  raw.lstat = (remote, callback) => {
+    fake.entries(path.posix.dirname(remote)).then(items => {
+      const item = items.find(entry => entry.name === path.posix.basename(remote));
+      if (!item) return callback(Object.assign(new Error('No such file'), { code: 2 }));
+      callback(null, { size: item.size, mtime: 1_700_000_000, isDirectory: () => item.type === 'd', isFile: () => item.type === '-' });
+    });
+  };
+  const listings = [];
   const config = { protocol: 'sftp', host: 'example.com', port: 22, user: 'u', password: 'p', remoteRoot: '/project', localRoot: local, extra: [], maxBytes: 1024, sftpHostKeySha256: fingerprint };
   const workspace = new FtpWorkspace(config, () => new SftpTransport(config, fake));
   assert.deepEqual((await workspace.list()).entries.map(item => item.name), ['src']);
@@ -226,6 +240,8 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   assert.deepEqual(noDelay, [true]);
   await assert.rejects(workspace.download('link'), /symlink/i);
   assert.equal((await workspace.download('src/a.php')).status, 'downloaded');
+  // A file is asked about by its own path. Only remote_list listed a directory.
+  assert.deepEqual(listings, ['/project']);
   await fs.writeFile(path.join(local, 'src', 'a.php'), 'new');
   const rename = fake.posixRename;
   fake.posixRename = async () => { throw new Error('Server does not support this extended request'); };
@@ -292,6 +308,45 @@ test('SFTP transport reads a private key file without exposing it in results', a
   });
   await transport.access();
   await transport.close();
+});
+
+test('SFTP looks one path up without listing its directory', async () => {
+  const answers = new Map([
+    ['/project/a.php', { size: 12, mtime: 1_700_000_000, isDirectory: () => false, isFile: () => true }],
+    ['/project/src', { size: 4096, mtime: 1_700_000_000, isDirectory: () => true, isFile: () => false }],
+    ['/project/link', { size: 9, mtime: 1_700_000_000, isDirectory: () => false, isFile: () => false }]
+  ]);
+  const transport = new SftpTransport({}, {
+    async exists() { return 'd'; },
+    async list(target) {
+      listed.push(target);
+      if (target === '/project/locked') throw Object.assign(new Error('Permission denied'), { code: 3 });
+      return [{ name: 'b.php', type: '-', size: 7 }];
+    },
+    sftp: {
+      lstat(target, callback) {
+        if (target === '/project/locked/a.php') return callback(Object.assign(new Error('Permission denied'), { code: 3 }));
+        if (target.startsWith('/project/vague/')) return callback(Object.assign(new Error('Failure'), { code: 4 }));
+        if (!answers.has(target)) return callback(Object.assign(new Error('No such file'), { code: 2 }));
+        callback(null, answers.get(target));
+      }
+    }
+  });
+  const listed = [];
+  await transport.cd('/project');
+  assert.deepEqual(await transport.lookup('a.php'), { name: 'a.php', type: FileType.File, size: 12, modifiedAt: new Date(1_700_000_000_000) });
+  assert.equal((await transport.lookup('src')).type, FileType.Directory);
+  // The link itself, so the workspace can refuse it as it does in a listing.
+  assert.equal((await transport.lookup('link')).type, FileType.SymbolicLink);
+  assert.equal(await transport.lookup('missing.php'), null);
+  assert.deepEqual(listed, []);
+  // A server that answers a missing name with a general failure: the
+  // listing says whether the name is there.
+  assert.equal(await transport.lookup('vague/missing.php'), null);
+  assert.equal((await transport.lookup('vague/b.php')).size, 7);
+  // A real refusal is not "nothing has that name"; the listing repeats it.
+  await assert.rejects(transport.lookup('locked/a.php'), /Permission denied/);
+  assert.deepEqual(listed, ['/project/vague', '/project/vague', '/project/locked']);
 });
 
 test('SFTP directory creation fails on an existing directory and removal is not recursive', async () => {
