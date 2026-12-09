@@ -90,9 +90,13 @@ const uploadOutput = z.object({
   warning: z.string().optional()
 });
 
+// A batch that stopped is an error result, which carries these fields too:
+// files then holds the uploads that finished before the failure.
 const batchUploadOutput = z.object({
-  status: z.literal('uploaded'),
-  files: z.array(uploadOutput)
+  status: z.enum(['uploaded', 'stopped']),
+  files: z.array(uploadOutput),
+  failed: z.object({ path: z.string(), reason: z.string() }).optional(),
+  notAttempted: z.array(z.string()).optional()
 });
 
 export function redact(text, secrets) {
@@ -110,7 +114,9 @@ function tool(name, workspace, fn) {
         const { password, sftpPassphrase } = workspace.config ?? {};
         console.error(`[ftp-workspace-mcp] ${name}: ${redact(unexpected?.message ?? unexpected, [password, sftpPassphrase])}`);
       }
-      if (error instanceof UserError) return { content: [{ type: 'text', text: error.message }], isError: true };
+      if (error instanceof UserError) {
+        return { content: [{ type: 'text', text: error.message }], isError: true, ...(error.details && { structuredContent: error.details }) };
+      }
       return { content: [{ type: 'text', text: failureMessage(error) }], isError: true };
     }
   };
@@ -160,7 +166,7 @@ export function createServer(workspace) {
     annotations: { readOnlyHint: true }
   }, tool('remote_preview_upload_batch', workspace, ({ paths }) => workspace.previewUploadBatch(paths)));
   server.registerTool('remote_upload_batch', {
-    description: 'Upload the changed files of one remote_preview_upload_batch, one after another, each checked and verified like remote_upload. Stops at the first file that fails: the error names the files uploaded before it, the reason, and the files not attempted. Uploaded files stay uploaded.',
+    description: 'Upload the changed files of one remote_preview_upload_batch, one after another, each checked and verified like remote_upload. Stops at the first file that fails: the error names the files uploaded before it, the reason, and the files not attempted, and its structured content has status stopped with the same in files, failed, and notAttempted. Uploaded files stay uploaded.',
     inputSchema: z.object({ uploadToken: z.string().uuid() }),
     outputSchema: batchUploadOutput,
     annotations: { readOnlyHint: false, destructiveHint: true }

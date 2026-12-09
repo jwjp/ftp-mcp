@@ -41,3 +41,35 @@ test('server.json matches package.json and lists every documented variable', asy
   const documented = JSON.parse((await read('README.md')).match(/^env_vars = (\[.*\])$/mu)[1]);
   assert.deepEqual(npm.environmentVariables.map(variable => variable.name).sort(), documented.sort());
 });
+
+test('a batch that stopped is an error result that also carries its fields', async () => {
+  const { Client, InMemoryTransport } = await import('@modelcontextprotocol/client');
+  const { createServer } = await import('../src/server.js');
+  const { UserError } = await import('../src/paths.js');
+  const details = {
+    status: 'stopped',
+    files: [{ path: 'a.php', status: 'uploaded', sha256: 'a'.repeat(64), bytes: 1 }],
+    failed: { path: 'b, c.php', reason: 'Remote file changed since the preview.' },
+    notAttempted: ['d.php']
+  };
+  const server = createServer({
+    config: {},
+    async uploadBatch() { throw Object.assign(new UserError('Uploaded a.php. b, c.php failed.'), { details }); },
+    async previewUploadBatch() { throw new UserError('Name each file once.'); }
+  });
+  const [near, far] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'ftp-workspace-test', version: '1.0.0' });
+  await Promise.all([server.connect(far), client.connect(near)]);
+  try {
+    const stopped = await client.callTool({ name: 'remote_upload_batch', arguments: { uploadToken: '00000000-0000-4000-8000-000000000000' } });
+    assert.equal(stopped.isError, true);
+    assert.equal(stopped.content[0].text, 'Uploaded a.php. b, c.php failed.');
+    assert.deepEqual(stopped.structuredContent, details);
+    // Other refusals have nothing more to say than their message.
+    const refused = await client.callTool({ name: 'remote_preview_upload_batch', arguments: { paths: ['a.php'] } });
+    assert.equal(refused.isError, true);
+    assert.equal(refused.structuredContent, undefined);
+  } finally {
+    await client.close();
+  }
+});

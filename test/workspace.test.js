@@ -203,8 +203,16 @@ test('a batch stops at the first file that fails and says where it stopped', asy
   const preview = await workspace.previewUploadBatch(['a.php', 'b.php', 'c.php', 'd.php']);
   // Another writer changes one file between the preview and the upload.
   files.set('c.php', Buffer.from('someone else'));
-  await assert.rejects(workspace.uploadBatch(preview.uploadToken), {
-    message: 'Uploaded a.php, b.php. c.php failed: Remote file changed since the preview. Not attempted: d.php. Preview the files that were not uploaded again.'
+  await assert.rejects(workspace.uploadBatch(preview.uploadToken), error => {
+    assert.equal(error.message, 'Uploaded a.php, b.php. c.php failed: Remote file changed since the preview. Not attempted: d.php. Preview the files that were not uploaded again.');
+    // The same as fields, in the shape of a batch result.
+    assert.deepEqual({ ...error.details, files: error.details.files.map(file => [file.path, file.status]) }, {
+      status: 'stopped',
+      files: [['a.php', 'uploaded'], ['b.php', 'uploaded']],
+      failed: { path: 'c.php', reason: 'Remote file changed since the preview.' },
+      notAttempted: ['d.php']
+    });
+    return true;
   });
   assert.deepEqual([...files].map(([name, data]) => [name, data.toString()]), [['a.php', 'new a.php'], ['b.php', 'new b.php'], ['c.php', 'someone else'], ['d.php', 'old d.php']]);
   // An unexpected error is reported by its code only, as for one file.
@@ -385,41 +393,52 @@ test('failed FTP replacement reports recovery paths even if rollback and cleanup
 test('configuration requires an existing local root and validates FTP mode', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const env = { FTP_HOST: 'example.com', FTP_USER: 'u', FTP_PASS: 'p', FTP_REMOTE_ROOT: '/project', FTP_LOCAL_ROOT: root };
+  const env = { REMOTE_PROTOCOL: 'ftps', REMOTE_HOST: 'example.com', REMOTE_USER: 'u', REMOTE_PASSWORD: 'p', REMOTE_ROOT: '/project', LOCAL_ROOT: root };
   assert.equal(loadConfig(env).secure, true);
   assert.equal(loadConfig(env).port, 21);
-  assert.match(loadConfig(env).warnings.join('\n'), /REMOTE_PROTOCOL is not set; using explicit FTPS/);
-  assert.deepEqual(loadConfig({ ...env, FTP_SECURE: 'true' }).warnings, []);
-  assert.deepEqual(loadConfig({ ...env, REMOTE_PROTOCOL: 'ftps' }).warnings, []);
+  assert.deepEqual(loadConfig(env).warnings, []);
   assert.deepEqual(loadConfig({ ...env, REMOTE_PROTOCOL: 'ftp' }).warnings.map(w => /plain FTP/.test(w)), [true]);
-  assert.equal(loadConfig({ ...env, FTP_SECURE: 'false' }).secure, false);
-  assert.equal(loadConfig({ ...env, FTP_SECURE: 'implicit' }).port, 990);
-  assert.equal(loadConfig({ ...env, FTP_SECURE: 'implicit', FTP_PORT: '2121' }).port, 2121);
-  assert.throws(() => loadConfig({ ...env, FTP_REMOTE_ROOT: '/../secret' }));
-  assert.throws(() => loadConfig({ ...env, FTP_PASS: 'line\nbreak' }), /unsupported by FTP/);
-  for (const host of ['ftp://example.com', 'user@example.com', 'example.com/site', 'example .com']) {
-    assert.throws(() => loadConfig({ ...env, FTP_HOST: host }), /REMOTE_HOST/);
+  assert.equal(loadConfig({ ...env, REMOTE_PROTOCOL: 'ftp' }).secure, false);
+  assert.equal(loadConfig({ ...env, REMOTE_PROTOCOL: 'ftps-implicit' }).port, 990);
+  assert.equal(loadConfig({ ...env, REMOTE_PROTOCOL: 'ftps-implicit', REMOTE_PORT: '2121' }).port, 2121);
+  assert.throws(() => loadConfig({ ...env, REMOTE_PROTOCOL: 'scp' }), /REMOTE_PROTOCOL must be/);
+  for (const name of ['REMOTE_PROTOCOL', 'REMOTE_HOST', 'REMOTE_USER', 'REMOTE_PASSWORD', 'REMOTE_ROOT', 'LOCAL_ROOT']) {
+    assert.throws(() => loadConfig({ ...env, [name]: undefined }), { message: `Missing ${name}.` });
   }
-  assert.equal(loadConfig({ ...env, FTP_HOST: '::1' }).host, '::1');
+  assert.throws(() => loadConfig({ ...env, REMOTE_ROOT: '/../secret' }));
+  assert.throws(() => loadConfig({ ...env, REMOTE_PASSWORD: 'line\nbreak' }), /unsupported by FTP/);
+  for (const host of ['ftp://example.com', 'user@example.com', 'example.com/site', 'example .com']) {
+    assert.throws(() => loadConfig({ ...env, REMOTE_HOST: host }), /REMOTE_HOST/);
+  }
+  assert.equal(loadConfig({ ...env, REMOTE_HOST: '::1' }).host, '::1');
+});
+
+test('configuration refuses the variable names of versions before 0.12', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const env = { REMOTE_PROTOCOL: 'ftps', REMOTE_HOST: 'example.com', REMOTE_USER: 'u', REMOTE_PASSWORD: 'p', REMOTE_ROOT: '/project', LOCAL_ROOT: root };
+  // An exclusion that is no longer read must not be dropped in silence.
+  assert.throws(() => loadConfig({ ...env, FTP_EXCLUDE: 'uploads' }), { message: 'FTP_EXCLUDE is no longer read. Use the REMOTE_* names from the README.' });
+  assert.throws(() => loadConfig({ FTP_HOST: 'example.com', FTP_PASS: 'p', FTP_SECURE: 'false' }), { message: 'FTP_HOST, FTP_PASS, FTP_SECURE are no longer read. Use the REMOTE_* names from the README.' });
+  // A blank one is unset, and other tools' variables are not this server's.
+  assert.equal(loadConfig({ ...env, FTP_HOST: '', FTP_PROXY: 'http://proxy.example.com', SFTP_TIMEOUT_MS: '1000' }).host, 'example.com');
 });
 
 test('configuration treats empty and blank values as unset', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   // An MCP client leaves "" behind for an unset ${VAR} reference.
-  const env = { FTP_HOST: 'example.com', FTP_USER: 'u', FTP_PASS: 'p', FTP_REMOTE_ROOT: '/project', FTP_LOCAL_ROOT: root, FTP_SECURE: 'false' };
-  const blank = loadConfig({ ...env, REMOTE_HOST: '', REMOTE_PASSWORD: '', REMOTE_PORT: '', REMOTE_PROTOCOL: '' });
-  assert.equal(blank.host, 'example.com');
-  assert.equal(blank.password, 'p');
-  assert.equal(blank.port, 21);
-  assert.equal(blank.protocol, 'ftp');
-  assert.throws(() => loadConfig({ ...env, FTP_HOST: '', REMOTE_HOST: '' }), /Missing REMOTE_HOST/);
-  const spaces = loadConfig({ ...env, REMOTE_HOST: '  ', REMOTE_PASSWORD: '	', REMOTE_PORT: ' ', REMOTE_PROTOCOL: '   ', REMOTE_EXCLUDE: ' ' });
-  assert.equal(spaces.host, 'example.com');
-  assert.equal(spaces.password, 'p');
-  assert.equal(spaces.port, 21);
-  assert.equal(spaces.protocol, 'ftp');
-  assert.deepEqual(spaces.extra, []);
+  const env = { REMOTE_PROTOCOL: 'ftp', REMOTE_HOST: 'example.com', REMOTE_USER: 'u', REMOTE_PASSWORD: 'p', REMOTE_ROOT: '/project', LOCAL_ROOT: root };
+  for (const blank of ['', '  ', '\t']) {
+    const config = loadConfig({ ...env, REMOTE_PORT: blank, REMOTE_EXCLUDE: blank, REMOTE_MAX_FILE_BYTES: blank, REMOTE_ALLOW_DELETE: blank });
+    assert.equal(config.port, 21);
+    assert.deepEqual(config.extra, []);
+    assert.equal(config.maxBytes, 10 * 1024 * 1024);
+    assert.equal(config.allowDelete, false);
+    assert.throws(() => loadConfig({ ...env, REMOTE_HOST: blank }), /Missing REMOTE_HOST/);
+    assert.throws(() => loadConfig({ ...env, REMOTE_PROTOCOL: blank }), /Missing REMOTE_PROTOCOL/);
+    assert.throws(() => loadConfig({ ...env, REMOTE_PASSWORD: blank }), /Missing REMOTE_PASSWORD/);
+  }
   // Only blank values are dropped; a password keeps its own spaces.
   assert.equal(loadConfig({ ...env, REMOTE_PASSWORD: ' secret ' }).password, ' secret ');
 });
