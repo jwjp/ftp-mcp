@@ -188,7 +188,7 @@ export class FtpWorkspace {
 
   // What the listing of its parent says about component `i` of a path, or
   // null if it is not there. A transport that can ask about one path does
-  // that; FTP has only the listing.
+  // that instead.
   async #component(client, parts, i) {
     const found = client.lookup
       ? await client.lookup(parts.slice(0, i + 1).join('/'))

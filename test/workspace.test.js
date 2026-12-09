@@ -1115,7 +1115,8 @@ test('compare hashes at most COMPARE_HASH_LIMIT same-size pairs per page', async
 });
 
 // unix: whether the server's listing carries permission bits.
-async function ftpReplacement(t, unix) {
+// mlst: whether the server answers MLST, with the Unix mode among its facts.
+async function ftpReplacement(t, unix, mlst = false) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   await fs.mkdir(path.join(root, 'site'));
@@ -1130,6 +1131,15 @@ async function ftpReplacement(t, unix) {
     async protectWhitespace(name) { return name; },
     async send(command) {
       commands.push(command);
+      if (command.startsWith('MLST ')) {
+        if (!mlst) throw Object.assign(new Error('500 Unknown command.'), { code: 500 });
+        const name = command.slice(5);
+        const file = files.get(name);
+        const directory = !file && [...files.keys()].some(key => key.startsWith(`${name}/`));
+        if (!file && !directory) throw Object.assign(new Error(`550 '${name}' cannot be listed`), { code: 550 });
+        const facts = file ? `type=file;size=${file.data.length};UNIX.mode=0${file.mode.toString(8)};` : 'type=dir;UNIX.mode=0755;';
+        return { code: 250, message: `250- Listing ${name}\r\n modify=20261209034759;${facts} /${name}\r\n250 End` };
+      }
       if (command.startsWith('RNFR ')) this.source = command.slice(5);
       if (command.startsWith('RNTO ')) { files.set(command.slice(5), files.get(this.source)); files.delete(this.source); }
       const [, mode, name] = command.match(/^SITE CHMOD ([0-7]+) (.+)$/u) ?? [];
@@ -1169,8 +1179,9 @@ test('an FTP replacement takes permission bits from listings it already read', a
   const { file, lists, sent } = await ftpReplacement(t, true);
   assert.deepEqual(file, { data: Buffer.from('new secret'), mode: 0o600 });
   // No LIST beyond the upload's own checks; the mode came from those listings.
+  // The server does not know MLST, which is asked once per connection.
   assert.equal(lists, 5);
-  assert.deepEqual(sent, ['SITE CHMOD 600 site/stage', 'RNFR site/stage', 'RNTO site/config.php']);
+  assert.deepEqual(sent, ['MLST site', 'SITE CHMOD 600 site/stage', 'RNFR site/stage', 'RNTO site/config.php']);
 });
 
 test('an FTP replacement asks nothing more of a server that lists no permissions', async t => {
@@ -1179,5 +1190,18 @@ test('an FTP replacement asks nothing more of a server that lists no permissions
   // The listing is the only source of FTP permissions, so another LIST
   // would not have them either.
   assert.equal(lists, 5);
-  assert.deepEqual(sent, ['RNFR site/stage', 'RNTO site/config.php']);
+  assert.deepEqual(sent, ['MLST site', 'RNFR site/stage', 'RNTO site/config.php']);
+});
+
+test('an FTP replacement asks about each path with MLST and keeps the permission bits', async t => {
+  const { file, lists, sent } = await ftpReplacement(t, true, true);
+  assert.deepEqual(file, { data: Buffer.from('new secret'), mode: 0o600 });
+  // Every check went over the control connection; no directory was listed.
+  assert.equal(lists, 0);
+  assert.deepEqual(sent, [
+    'MLST site', 'MLST site/config.php',
+    'MLST site/stage', 'MLST site/config.php',
+    'SITE CHMOD 600 site/stage', 'RNFR site/stage', 'RNTO site/config.php',
+    'MLST site/config.php'
+  ]);
 });
