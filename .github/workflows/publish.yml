@@ -65,20 +65,23 @@ jobs:
         with:
           ref: ${{ github.event.release.tag_name }}
       # The registry rejects a version npm does not serve yet, and a new
-      # version took about 2.5 minutes to appear for 0.6.1.
+      # version took about 2.5 minutes to appear for 0.6.1. npm lists a
+      # version before it serves the package file: for 0.12.0 the file was
+      # still missing five minutes after the version was listed, so an
+      # install from the registry entry failed. Wait for the file itself.
       - name: Wait for npm to serve the new version
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
           spec="$(jq -r .name package.json)@${TAG#v}"
-          for attempt in $(seq 1 40); do
-            if npm view "$spec" version >/dev/null 2>&1; then
-              echo "$spec is available."
+          for attempt in $(seq 1 80); do
+            if tarball="$(npm view "$spec" dist.tarball 2>/dev/null)" && [ -n "$tarball" ] && curl --fail --silent --head --output /dev/null "$tarball"; then
+              echo "$spec is available at $tarball."
               exit 0
             fi
             sleep 15
           done
-          echo "::error::$spec did not appear on npm within 10 minutes."
+          echo "::error::npm did not serve $spec within 20 minutes. Run this job again once it does."
           exit 1
       - uses: ./.github/actions/mcp-publisher
       - run: mcp-publisher login github-oidc
