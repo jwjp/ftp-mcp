@@ -236,6 +236,11 @@ export class SftpTransport {
     }
     try { await this.#run('connection', () => this.client.connect(config)); }
     catch (error) { throw sftpAccessError(error, this.config, presented); }
+    // Without its optional native build, ssh2 hands a packet to the socket
+    // in several small writes. TCP then holds the later ones back until the
+    // server acknowledges the first, which a server may put off for 40 ms:
+    // on every request, and on every chunk of a transfer.
+    this.client.client.setNoDelay(true);
   }
   async cd(root) {
     if (await this.#run('root check', () => this.client.exists(root)) !== 'd') throw new UserError('Remote root is not a directory.');

@@ -81,12 +81,12 @@ test('SFTP trusts the keys in known_hosts when no fingerprint is pinned', async 
   assert.deepEqual(pinned.sftpKnownHostKeys, []);
 
   let options;
-  const transport = new SftpTransport(config, { async connect(value) { options = value; } });
+  const transport = new SftpTransport(config, { client: { setNoDelay() {} }, async connect(value) { options = value; } });
   await transport.access();
   assert.equal(options.hostVerifier(Buffer.from('host key good')), true);
   assert.equal(options.hostVerifier(Buffer.from('host key other')), false);
   assert.deepEqual(options.algorithms, { serverHostKey: ['ssh-ed25519'] });
-  await new SftpTransport(pinned, { async connect(value) { options = value; } }).access();
+  await new SftpTransport(pinned, { client: { setNoDelay() {} }, async connect(value) { options = value; } }).access();
   assert.equal(options.hostVerifier(Buffer.from('host key pinned')), true);
   assert.equal(options.hostVerifier(Buffer.from('host key good')), false);
   assert.equal(options.algorithms, undefined);
