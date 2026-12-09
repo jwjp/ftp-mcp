@@ -4,11 +4,18 @@ import path from 'node:path';
 // Version control, secrets, dependency trees, and agent, editor, or MCP
 // configuration that a downloaded file could use to run commands on this
 // machine. Mercurial's .hg/hgrc can define hooks that run commands.
+// Each of the agent and editor entries can start an MCP server, run a hook
+// or task, or load a plugin from the project folder.
 const DEFAULT_EXCLUDES = [
   '.git', '.hg', '.env', 'node_modules', 'vendor',
   '.ssh', '.netrc', '.git-credentials', '.htpasswd', '.npmrc', '.pypirc', '.pgpass',
-  '.mcp.json', '.claude', '.codex', '.cursor', '.gemini', '.vscode'
+  '.mcp.json', '.claude', '.codex', '.cursor', '.gemini', '.vscode',
+  '.aider.conf.yml', '.amazonq', '.clinerules', '.continue', '.idea', '.junie', '.kiro', '.opencode', 'opencode.json', 'opencode.jsonc',
+  '.qwen', '.roo', '.trae', '.windsurf', '.zed'
 ];
+// Paths of more than one name, wherever they occur. GitHub Copilot runs
+// the hooks in .github/hooks; the rest of .github is ordinary project files.
+const DEFAULT_EXCLUDED_PATHS = ['.github/hooks'];
 const TRANSFER_TEMP = /^\.mcp-(?:upload|backup|download)-[0-9a-f-]{36}\.tmp$/iu;
 
 // Windows device names refer to devices, not files, with or without an extension.
@@ -53,6 +60,7 @@ export function excluded(value, extra = []) {
   const lower = value.toLowerCase();
   const parts = lower.split('/');
   if (parts.some(part => part.startsWith('.env.') || TRANSFER_TEMP.test(part))) return true;
+  if (DEFAULT_EXCLUDED_PATHS.some(rule => `/${lower}/`.includes(`/${rule}/`))) return true;
   return [...DEFAULT_EXCLUDES, ...extra].some(item => {
     const rule = item.toLowerCase();
     return rule.includes('/') ? lower === rule || lower.startsWith(`${rule}/`) : parts.includes(rule);
