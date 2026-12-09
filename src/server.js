@@ -136,7 +136,7 @@ export function createServer(workspace) {
     annotations: { readOnlyHint: true }
   }, tool('remote_compare', workspace, ({ path, cursor, hash, recursive }) => workspace.compare(path, cursor, hash, recursive)));
   server.registerTool('remote_download', {
-    description: 'Download one remote file into the configured local root. Existing differing files require their current SHA-256 as expectedLocalSha256.',
+    description: 'Download one remote file into the configured local root. An existing local file that differs is replaced only when its current SHA-256 is passed as expectedLocalSha256; without it the call is refused and names that hash. A listed remote size other than the local one counts as differing without reading the remote file.',
     inputSchema: z.object({ path: relativeInput, expectedLocalSha256: sha256.optional() }),
     outputSchema: downloadOutput,
     annotations: { readOnlyHint: false }

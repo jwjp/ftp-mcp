@@ -477,6 +477,13 @@ export class FtpWorkspace {
       if (!entry) throw new UserError('Remote file does not exist.');
       const local = await this.localFile(relative);
       if (local.sha256 !== null && expectedLocalSha256 !== local.sha256) {
+        // A listed size other than the local one settles that the files
+        // differ, without reading the remote file. A listing that is wrong
+        // costs the caller a second call and nothing else: the local file is
+        // replaced only by a transfer that was read and compared in full.
+        if (Number.isSafeInteger(entry.size) && entry.size !== local.bytes) {
+          throw new UserError(`Local file differs. Its SHA-256 is ${local.sha256}; supply expectedLocalSha256 to replace it.`);
+        }
         const remote = await this.#readRemote(client, relative, entry);
         const latest = await this.localFile(relative);
         if (latest.sha256 === remote.sha256) return { path: relative, status: 'unchanged', ...remote };
