@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { loadConfig } from '../../src/config.js';
 import { createTransport } from '../../src/transports.js';
 import { FtpWorkspace } from '../../src/workspace.js';
@@ -49,6 +49,72 @@ async function open() {
       return (await fs.readdir(remote, { recursive: true })).filter(name => path.basename(name).startsWith('.mcp-'));
     }
   };
+}
+
+async function verifyInterruptedUpload({ workspace, remote, local, config, own, put, leftovers }) {
+  const name = 'interrupted.txt';
+  const original = 'keep original';
+  const replacement = Buffer.alloc(1024 * 1024, 65);
+  await fs.writeFile(`${remote}/${name}`, original);
+  await fs.writeFile(`${local}/${name}`, replacement);
+  own();
+
+  let interrupted = false;
+  const faulted = new FtpWorkspace(config, () => {
+    const client = createTransport(config);
+    const upload = client.uploadFrom.bind(client);
+    client.uploadFrom = async (source, staged) => {
+      // Keep the transfer in progress long enough to close its real network
+      // connection after the server has written the first chunk.
+      const paced = new Transform({
+        transform(chunk, _encoding, callback) {
+          setTimeout(() => callback(null, chunk), 25);
+        }
+      });
+      const transfer = upload(source.pipe(paced), staged).then(
+        () => ({ error: null }), error => ({ error })
+      );
+      try {
+        let written = false;
+        for (let attempt = 0; attempt < 200; attempt++) {
+          const stat = await fs.stat(`${remote}/${staged}`).catch(error => {
+            if (error.code === 'ENOENT') return null;
+            throw error;
+          });
+          if (stat?.size > 0) { written = true; break; }
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(written, true, 'the server must receive a partial staged upload');
+        interrupted = true;
+        if (config.protocol === 'sftp') client.client.client.destroy();
+        else client.client.close();
+        const { error } = await transfer;
+        if (error) throw error;
+        assert.fail('an interrupted transfer must not succeed');
+      } finally {
+        paced.destroy();
+      }
+    };
+    return client;
+  });
+
+  try {
+    const preview = await faulted.previewUpload(name);
+    await assert.rejects(faulted.upload(name, preview.uploadToken), /Temporary remote file may remain/);
+  } finally {
+    await faulted.close();
+  }
+  assert.equal(interrupted, true);
+  assert.equal(await read(`${remote}/${name}`), original);
+  const remains = await leftovers();
+  assert.equal(remains.length, 1, 'an interrupted upload should leave one staged file');
+  assert.deepEqual((await workspace.list('')).leftovers ?? [], remains);
+  for (const file of remains) await fs.rm(`${remote}/${file}`);
+
+  assert.equal((await put(name)).status, 'uploaded');
+  assert.deepEqual(await fs.readFile(`${remote}/${name}`), replacement);
+  await fs.rm(`${remote}/${name}`);
+  await fs.rm(`${local}/${name}`);
 }
 
 async function verify() {
@@ -152,9 +218,10 @@ async function verify() {
   assert.equal((await workspace.delete('obsolete.txt', deletion.deleteToken)).status, 'deleted');
   await assert.rejects(fs.stat(`${remote}/obsolete.txt`), { code: 'ENOENT' });
 
+  await verifyInterruptedUpload({ workspace, remote, local, config, own, put, leftovers });
   assert.deepEqual(await leftovers(), []);
   await workspace.close();
 }
 
 await verify();
-console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, new files, unusual names, symlinks, and deletion`);
+console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, interrupted uploads, unusual names, symlinks, and deletion`);
