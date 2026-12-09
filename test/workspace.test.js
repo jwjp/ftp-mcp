@@ -1066,6 +1066,34 @@ test('compare reads the sizes of a large local directory correctly', async t => 
   ]);
 });
 
+test('a compare page asks only for the sizes of the local files it shows', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const names = Array.from({ length: 450 }, (_, index) => `f${String(index).padStart(3, '0')}.txt`);
+  await Promise.all(names.map((name, index) => fs.writeFile(path.join(root, name), 'x'.repeat(index % 50))));
+  await fs.mkdir(path.join(root, 'f100'));
+  // The remote side has a name the local side lacks, on the first page.
+  const files = new Map([...names.map((name, index) => [name, Buffer.alloc(index === 449 ? 99 : index % 50)]), ['f000-remote.txt', Buffer.alloc(3)]]);
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => fakeClient(files));
+  const asked = t.mock.method(fs, 'lstat');
+  const sizesAsked = () => { const count = asked.mock.callCount(); asked.mock.resetCalls(); return count; };
+  const first = await workspace.compare('');
+  // 200 names: 198 local files, the local directory, and the remote-only file.
+  assert.deepEqual([first.entries.length, first.nextCursor, sizesAsked()], [200, 'f197.txt', 198]);
+  assert.deepEqual(first.entries.slice(0, 3).map(entry => [entry.name, entry.status, entry.localBytes]), [['f000-remote.txt', 'remoteOnly', null], ['f000.txt', 'sameSize', 0], ['f001.txt', 'sameSize', 1]]);
+  assert.deepEqual(first.entries.find(entry => entry.name === 'f100'), { name: 'f100', type: 'directory', status: 'localOnly', localBytes: null, remoteBytes: null });
+  const second = await workspace.compare('', first.nextCursor);
+  assert.deepEqual([second.entries.length, second.nextCursor, sizesAsked()], [200, 'f397.txt', 200]);
+  const third = await workspace.compare('', second.nextCursor);
+  assert.deepEqual([third.entries.length, third.truncated, sizesAsked()], [52, false, 52]);
+  assert.deepEqual(third.entries.at(-1), { name: 'f449.txt', type: 'file', status: 'sizeDiffers', localBytes: 49, remoteBytes: 99 });
+  assert.deepEqual([...first.entries, ...second.entries, ...third.entries].filter(entry => entry.type === 'file' && entry.status !== 'remoteOnly').map(entry => entry.localBytes), names.map((_, index) => index % 50));
+  // A recursive compare examines every file, so it needs every size.
+  const tree = await workspace.compare('', '', false, true);
+  assert.deepEqual(tree.entries.map(entry => entry.name), ['f000-remote.txt', 'f100', 'f449.txt']);
+  assert.equal(sizesAsked(), 450);
+});
+
 test('compare hashes at most COMPARE_HASH_LIMIT same-size pairs per page', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
