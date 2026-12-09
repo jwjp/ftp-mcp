@@ -447,11 +447,17 @@ test('excludes credential stores and agent configuration', () => {
   for (const bad of [
     '.ssh/id_ed25519', 'home/.netrc', '.git-credentials', 'admin/.htpasswd', '.npmrc', 'app/.pypirc', '.pgpass',
     '.claude/settings.json', 'sub/.codex/config.toml', '.CLAUDE/settings.local.json',
-    '.vscode/mcp.json', '.vscode/tasks.json', '.cursor/mcp.json', '.gemini/settings.json', '.hg/hgrc'
+    '.vscode/mcp.json', '.vscode/tasks.json', '.cursor/mcp.json', '.gemini/settings.json', '.hg/hgrc',
+    '.amazonq/mcp.json', '.continue/mcpServers/db.yaml', '.idea/workspace.xml', '.kiro/hooks/lint.json', '.kiro/settings/mcp.json',
+    '.opencode/plugins/run.js', 'opencode.json', 'sub/opencode.jsonc', '.roo/mcp.json', '.windsurf/hooks.json', '.zed/tasks.json',
+    '.github/hooks/session.json', 'app/.GitHub/Hooks/x.json',
+    '.aider.conf.yml', '.clinerules/hooks/PreToolUse', '.junie/mcp/mcp.json', '.qwen/settings.json', '.trae/mcp.json'
   ]) {
     assert.throws(() => safePath(bad), /excluded/);
   }
-  for (const good of ['docs/claude.md', 'src/vscode.js', 'cursor.php', 'npmrc.example']) assert.equal(safePath(good), good);
+  for (const good of ['docs/claude.md', 'src/vscode.js', 'cursor.php', 'npmrc.example', '.github/workflows/test.yml', 'hooks/.github', 'src/hooks/useZed.js', 'idea.txt']) {
+    assert.equal(safePath(good), good);
+  }
 });
 
 test('list pages through allowed entries in name order', async t => {
