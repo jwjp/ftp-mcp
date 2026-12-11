@@ -4,7 +4,7 @@ import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { FileType } from 'basic-ftp';
 import { DEFAULT_IDLE_TIMEOUT_MS } from './config.js';
-import { failureMessage, isRemoteTransferFile, localPath, safePath, UserError } from './paths.js';
+import { failureMessage, isRemoteTransferFile, localPath, relativePath, safePath, UserError } from './paths.js';
 import { createTransport } from './transports.js';
 
 const CHUNK_BYTES = 64 * 1024;
@@ -70,6 +70,17 @@ function redeem(store, token, relative, previewTool) {
   return record;
 }
 
+// Only the reserved file at the end of an otherwise allowed remote path may
+// bypass the normal exclusion rule. This never opens an excluded directory.
+function recoveryPath(value, extra) {
+  const relative = relativePath(value);
+  const name = path.posix.basename(relative);
+  if (!isRemoteTransferFile(name)) throw new UserError('Name one .mcp-upload-*.tmp or .mcp-backup-*.tmp file.');
+  const parent = path.posix.dirname(relative);
+  safePath(parent === '.' ? '' : parent, extra, { allowRoot: true });
+  return { relative, kind: name.toLowerCase().startsWith('.mcp-backup-') ? 'backup' : 'upload' };
+}
+
 // A connection as one operation uses it, noting in `state` whether any of its
 // requests failed. An operation that stops between requests, as when the
 // remote file does not exist or the local copy differs, got a complete reply
@@ -111,6 +122,7 @@ export class FtpWorkspace {
     this.clientFactory = clientFactory;
     this.previews = new Map();
     this.deletions = new Map();
+    this.recoveries = new Map();
     this.pendingWrite = Promise.resolve();
   }
 
@@ -780,6 +792,92 @@ export class FtpWorkspace {
         catch { throw new UserError('Delete was sent, but it could not be confirmed; list the directory before retrying.'); }
         if (remaining) throw new UserError('Remote file is still present after the delete; inspect it before retrying.');
         return { path: relative, status: 'deleted', sha256: preview.sha256, bytes: preview.bytes };
+      }, signal);
+    }, signal);
+  }
+
+  // Recovery is explicit because a backup name does not encode its original
+  // target, and an upload stage may belong to another process right now.
+  // Restoring only to a missing sibling avoids replacing a newer file.
+  async previewRecovery(action, leftoverPath, targetPath, signal) {
+    const { relative, kind } = recoveryPath(leftoverPath, this.config.extra);
+    if (action === 'restore') {
+      if (kind !== 'backup') throw new UserError('Only a backup file can be restored.');
+      targetPath = safePath(targetPath, this.config.extra);
+      if (path.posix.dirname(targetPath) !== path.posix.dirname(relative)) {
+        throw new UserError('Restore a backup only to a file in its own directory.');
+      }
+    } else if (action === 'remove') {
+      if (!this.config.allowDelete) throw new UserError('Remote cleanup is disabled; set REMOTE_ALLOW_DELETE=true to enable it.');
+      if (kind !== 'upload') throw new UserError('A backup may be the only copy of the previous file; restore it or inspect it with another client.');
+      if (targetPath !== undefined) throw new UserError('Do not name a target when removing an upload temporary file.');
+    } else throw new UserError('Choose restore or remove for recovery.');
+    return this.withClient(async client => {
+      if (action === 'restore' && await this.entry(client, targetPath)) {
+        throw new UserError('The restore target already exists; inspect both files before deciding what to keep.');
+      }
+      const entry = await this.#remoteEntry(client, relative);
+      if (!entry) throw new UserError('The leftover file does not exist.');
+      const snapshot = await this.#readRemote(client, relative, entry);
+      return {
+        action, leftoverPath: relative, ...(targetPath ? { targetPath } : {}),
+        ...snapshot,
+        recoveryToken: issue(this.recoveries, { relative, action, targetPath: targetPath ?? null, ...snapshot })
+      };
+    }, signal);
+  }
+
+  async recover(action, leftoverPath, targetPath, token, signal) {
+    const { relative, kind } = recoveryPath(leftoverPath, this.config.extra);
+    if (action === 'restore') {
+      if (kind !== 'backup') throw new UserError('Only a backup file can be restored.');
+      targetPath = safePath(targetPath, this.config.extra);
+      if (path.posix.dirname(targetPath) !== path.posix.dirname(relative)) throw new UserError('Restore a backup only to a file in its own directory.');
+    } else if (action === 'remove') {
+      if (!this.config.allowDelete) throw new UserError('Remote cleanup is disabled; set REMOTE_ALLOW_DELETE=true to enable it.');
+      if (kind !== 'upload') throw new UserError('A backup may be the only copy of the previous file; restore it or inspect it with another client.');
+      if (targetPath !== undefined) throw new UserError('Do not name a target when removing an upload temporary file.');
+    } else throw new UserError('Choose restore or remove for recovery.');
+    return this.#withWrite(() => {
+      const preview = redeem(this.recoveries, token, relative, 'remote_preview_recovery');
+      if (preview.action !== action || preview.targetPath !== (targetPath ?? null)) {
+        throw new UserError('This recovery token is for a different action or target; preview again.');
+      }
+      return this.withClient(async client => {
+        const entry = await this.#remoteEntry(client, relative);
+        if (!entry) throw new UserError('The leftover file disappeared since the preview.');
+        const current = await this.#readRemote(client, relative, entry);
+        if (current.sha256 !== preview.sha256 || current.bytes !== preview.bytes) {
+          throw new UserError('The leftover file changed since the preview.');
+        }
+        if (action === 'restore' && await this.entry(client, targetPath)) {
+          throw new UserError('The restore target appeared since the preview; inspect both files.');
+        }
+        stopIfCancelled(signal);
+        try {
+          if (action === 'restore') await client.rename(relative, targetPath, false);
+          else await client.remove(relative);
+        } catch (error) {
+          throw new UserError(`Recovery could not be confirmed; inspect ${relative}${targetPath ? ` and ${targetPath}` : ''} before retrying.`, { cause: error });
+        }
+        let remaining;
+        let restored;
+        try {
+          remaining = await this.entry(client, relative);
+          if (action === 'restore') {
+            const target = await this.#remoteEntry(client, targetPath);
+            restored = target ? await this.#readRemote(client, targetPath, target) : null;
+          }
+        } catch (error) {
+          throw new UserError(`Recovery was sent but could not be verified; inspect ${relative}${targetPath ? ` and ${targetPath}` : ''}.`, { cause: error });
+        }
+        if (remaining || (action === 'restore' && (restored?.sha256 !== preview.sha256 || restored.bytes !== preview.bytes))) {
+          throw new UserError(`Recovery did not reach its verified state; inspect ${relative}${targetPath ? ` and ${targetPath}` : ''}.`);
+        }
+        return {
+          status: action === 'restore' ? 'restored' : 'removed', leftoverPath: relative,
+          ...(targetPath ? { targetPath } : {}), sha256: preview.sha256, bytes: preview.bytes
+        };
       }, signal);
     }, signal);
   }

@@ -224,6 +224,21 @@ async function verifyUncertainRename({ workspace, remote, local, config, own, le
   await fs.rm(`${local}/${name}`);
 }
 
+async function verifyRecovery({ workspace, remote, own, leftovers }) {
+  const backup = '.mcp-backup-11111111-2222-3333-4444-555555555555.tmp';
+  const stage = '.mcp-upload-11111111-2222-3333-4444-555555555555.tmp';
+  await fs.writeFile(`${remote}/${backup}`, 'previous version');
+  await fs.writeFile(`${remote}/${stage}`, 'partial version');
+  own();
+  assert.deepEqual((await workspace.list('')).leftovers, [backup, stage]);
+  const restore = await workspace.previewRecovery('restore', backup, 'recovered.txt');
+  assert.equal((await workspace.recover('restore', backup, 'recovered.txt', restore.recoveryToken)).status, 'restored');
+  assert.equal(await read(`${remote}/recovered.txt`), 'previous version');
+  const cleanup = await workspace.previewRecovery('remove', stage);
+  assert.equal((await workspace.recover('remove', stage, undefined, cleanup.recoveryToken)).status, 'removed');
+  assert.deepEqual(await leftovers(), []);
+}
+
 async function verify() {
   const { workspace, remote, local, config, own, put, leftovers } = await open();
   const directories = ['sp ace', '한글', '-dash'];
@@ -349,6 +364,7 @@ async function verify() {
   await verifyInterruptedUpload({ workspace, remote, local, config, own, put, leftovers });
   await verifyInterruptedDownload({ workspace, remote, local, config, own });
   await verifyUncertainRename({ workspace, remote, local, config, own, leftovers });
+  await verifyRecovery({ workspace, remote, own, leftovers });
   assert.deepEqual(await leftovers(), []);
   await workspace.close();
 }
@@ -376,14 +392,15 @@ async function verifyFixedModes() {
     assert.equal(await read(`${remote}/${name}`), `new ${name}`);
     assert.equal(await modeOf(`${remote}/${name}`), 0o644);
   }
+  await verifyRecovery({ workspace, remote, own, leftovers });
   assert.deepEqual(await leftovers(), []);
   await workspace.close();
 }
 
 if (scenario === 'fixed') {
   await verifyFixedModes();
-  console.log(`${protocol} (${scenario}): verified that a private file is not replaced through a readable one`);
+  console.log(`${protocol} (${scenario}): verified private replacement refusal and explicit recovery`);
 } else {
   await verify();
-  console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, interrupted transfers, uncertain renames, unusual names, symlinks, and deletion`);
+  console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, interrupted transfers, uncertain renames, unusual names, symlinks, deletion, and recovery`);
 }
