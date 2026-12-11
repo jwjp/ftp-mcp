@@ -73,6 +73,8 @@ test('remove requires deletion enabled and never removes a backup', async t => {
   const { workspace, files } = await fixture(t, { [upload]: 'partial', [backup]: 'old' });
   await assert.rejects(workspace.previewRecovery('remove', backup), /only copy/);
   await assert.rejects(workspace.previewRecovery('remove', 'ordinary.txt'), /Name one/);
+  await assert.rejects(workspace.previewRecovery('remove', '.mcp-upload-not-a-uuid.tmp'), /Name one/);
+  await assert.rejects(workspace.previewRecovery('remove', '../' + upload), /parent/);
   await assert.rejects(workspace.previewRecovery('remove', '.env/' + upload), /excluded/);
   const preview = await workspace.previewRecovery('remove', upload);
   assert.equal(preview.bytes, 7);
@@ -83,6 +85,20 @@ test('remove requires deletion enabled and never removes a backup', async t => {
   assert.equal(files.get(backup).toString(), 'old');
   const disabled = await fixture(t, { [upload]: 'partial' }, false);
   await assert.rejects(disabled.workspace.previewRecovery('remove', upload), /REMOTE_ALLOW_DELETE/);
+});
+
+test('recovery refuses oversized files and a leftover that became a symlink', async t => {
+  const { workspace, files, client, requests } = await fixture(t, { [backup]: 'x'.repeat(1025), [upload]: 'partial' });
+  await assert.rejects(workspace.previewRecovery('restore', backup, 'site.php'), /REMOTE_MAX_FILE_BYTES/);
+  assert.equal(requests.length, 0, 'a listed over-limit file is not read');
+  const preview = await workspace.previewRecovery('remove', upload);
+  const lookup = client.lookup;
+  client.lookup = name => name === upload
+    ? { name, type: FileType.SymbolicLink, size: 7 }
+    : lookup(name);
+  await assert.rejects(workspace.recover('remove', upload, undefined, preview.recoveryToken), /symlink/);
+  assert.equal(files.get(upload).toString(), 'partial');
+  assert.equal(requests.some(request => request.startsWith('remove')), false);
 });
 
 test('cleanup refuses a changed upload and reports an uncertain restore', async t => {
@@ -97,6 +113,28 @@ test('cleanup refuses a changed upload and reports an uncertain restore', async 
   assert.equal(files.get('site.php').toString(), 'old');
 });
 
+test('a lost cleanup reply is reported as uncertain even if the file is gone', async t => {
+  const { workspace, files, client } = await fixture(t, { [upload]: 'partial' });
+  const preview = await workspace.previewRecovery('remove', upload);
+  client.remove = async name => { files.delete(name); throw new Error('reply lost'); };
+  await assert.rejects(workspace.recover('remove', upload, undefined, preview.recoveryToken), /could not be confirmed.*mcp-upload/);
+  assert.equal(files.has(upload), false);
+  await assert.rejects(workspace.previewRecovery('remove', upload), /does not exist/);
+});
+
+test('an acknowledged restore is not reported as success without the old bytes at the target', async t => {
+  const { workspace, files, client } = await fixture(t, { [backup]: 'old' });
+  const noMove = await workspace.previewRecovery('restore', backup, 'site.php');
+  client.rename = async () => {};
+  await assert.rejects(workspace.recover('restore', backup, 'site.php', noMove.recoveryToken), /verified state/);
+  assert.equal(files.get(backup).toString(), 'old');
+  assert.equal(files.has('site.php'), false);
+  const corrupted = await workspace.previewRecovery('restore', backup, 'site.php');
+  client.rename = async (from, to) => { files.delete(from); files.set(to, Buffer.from('bad')); };
+  await assert.rejects(workspace.recover('restore', backup, 'site.php', corrupted.recoveryToken), /verified state/);
+  assert.equal(files.get('site.php').toString(), 'bad');
+});
+
 test('a cancelled recovery leaves the leftover and target as they were', async t => {
   const { workspace, files, client, requests } = await fixture(t, { [backup]: 'old' });
   const preview = await workspace.previewRecovery('restore', backup, 'site.php');
@@ -107,6 +145,17 @@ test('a cancelled recovery leaves the leftover and target as they were', async t
   assert.equal(files.get(backup).toString(), 'old');
   assert.equal(files.has('site.php'), false);
   assert.equal(requests.some(request => request.startsWith('rename')), false);
+});
+
+test('a recovery cancelled before it starts does not consume its token', async t => {
+  const { workspace, files, requests } = await fixture(t, { [backup]: 'old' });
+  const preview = await workspace.previewRecovery('restore', backup, 'site.php');
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(workspace.recover('restore', backup, 'site.php', preview.recoveryToken, controller.signal), /Cancelled/);
+  assert.equal(requests.some(request => request.startsWith('rename')), false);
+  assert.equal(files.has(backup), true);
+  assert.equal((await workspace.recover('restore', backup, 'site.php', preview.recoveryToken)).status, 'restored');
 });
 
 test('the MCP recovery pair returns a structured preview and verified result', async t => {
