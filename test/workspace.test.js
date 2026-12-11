@@ -571,6 +571,47 @@ test('list names the files an interrupted upload left behind', async t => {
   await assert.rejects(workspace.download(`src/${backup}`), /excluded/);
 });
 
+test('list and compare count the entries they do not show', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const x = Buffer.from('x');
+  const files = new Map([
+    ['a.php', x], ['b.php', x], ['a:b.txt', x], ['end.', x], ['.env', x], ['vendor/lib.php', x],
+    ['.mcp-backup-11111111-2222-3333-4444-555555555555.tmp', x],
+    ['one/.env', x], ['one/a.php', x], ['two/.env', x], ['two/a:b', x], ['two/a.php', x]
+  ]);
+  const client = fakeClient(files);
+  const list = client.list;
+  client.list = async dir => [...await list(dir), ...(dir === '.' ? [{ name: 'link', type: FileType.SymbolicLink, size: 1 }] : [])];
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024 }, () => client);
+  // A symlink, two names, an excluded file and directory. The backup file is
+  // named as a leftover instead. Every page gives the number.
+  const listed = await workspace.list();
+  assert.deepEqual(listed.entries.map(entry => entry.name), ['a.php', 'b.php', 'one', 'two']);
+  assert.equal(listed.leftovers.length, 1);
+  assert.equal(listed.hidden, 5);
+  assert.equal((await workspace.list('', 'a.php')).hidden, 5);
+
+  for (const name of ['one', 'two']) {
+    await fs.mkdir(path.join(root, name));
+    await fs.writeFile(path.join(root, name, 'a.php'), 'x');
+  }
+  await fs.writeFile(path.join(root, 'one', '.env'), 'x');
+  await fs.writeFile(path.join(root, 'a.php'), 'x');
+  const flat = await workspace.compare();
+  assert.equal(flat.remoteHidden, 6);
+  assert.ok(!('localHidden' in flat), 'absent when nothing is hidden');
+  assert.equal((await workspace.compare('', 'one')).remoteHidden, 6);
+
+  // A recursive compare adds up the directories on both sides.
+  const tree = await workspace.compare('', '', false, true);
+  assert.deepEqual([tree.localHidden, tree.remoteHidden], [1, 9]);
+  // A resumed call leaves out those on its way that an earlier call counted.
+  const rest = await workspace.compare('', 'one/a.php', false, true);
+  assert.deepEqual([rest.localHidden, rest.remoteHidden], [undefined, 2]);
+  assert.equal((await workspace.compare('', 'one', false, true)).remoteHidden, 3);
+});
+
 test('an acknowledged download of identical content reports unchanged and leaves no temporary file', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -892,9 +933,10 @@ test('compare reports how a local directory differs from its remote counterpart'
       { name: 'remote.php', type: 'file', status: 'remoteOnly', localBytes: null, remoteBytes: 1 },
       { name: 'same.php', type: 'file', status: 'sameSize', localBytes: 3, remoteBytes: 3 },
       { name: 'thing', type: 'mixed', status: 'typeDiffers', localBytes: null, remoteBytes: 9 }
-    ]
+    ],
+    // Excluded entries (.env, node_modules, vendor) never appear by name.
+    localHidden: 2, remoteHidden: 1
   });
-  // Excluded entries (.env, node_modules, vendor) never appear.
   const hashed = await workspace.compare('src', '', true);
   assert.equal(hashed.hashLimited, false);
   assert.deepEqual(hashed.entries.filter(entry => entry.name.endsWith('.php') && entry.localBytes === entry.remoteBytes).map(entry => [entry.name, entry.status]),
@@ -935,7 +977,7 @@ test('a recursive compare reports only what differs, through directories on both
   // Same-size files are taken as unchanged, and a directory on one side only
   // is reported itself, without its contents.
   assert.deepEqual(tree, {
-    path: '', localExists: true, remoteExists: true, truncated: false, nextCursor: null, sameSizeSkipped: 4,
+    path: '', localExists: true, remoteExists: true, truncated: false, nextCursor: null, sameSizeSkipped: 4, localHidden: 2, remoteHidden: 1,
     entries: [
       { name: 'localdir', type: 'directory', status: 'localOnly', localBytes: null, remoteBytes: null },
       { name: 'remotedir', type: 'directory', status: 'remoteOnly', localBytes: null, remoteBytes: null },
