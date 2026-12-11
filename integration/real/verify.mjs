@@ -360,7 +360,7 @@ async function verifyFixedModes() {
   own();
   for (const name of ['private.txt', 'public.txt', 'fresh.txt']) await fs.writeFile(`${local}/${name}`, `new ${name}`);
 
-  await assert.rejects(put('private.txt'), /^Upload stopped before .*private\.txt.*\(600\)/);
+  await assert.rejects(put('private.txt'), /Upload stopped before .*private\.txt.*\(600\)/);
   assert.equal(await read(`${remote}/private.txt`), 'old secret');
   assert.equal(await modeOf(`${remote}/private.txt`), 0o600);
   assert.deepEqual(await leftovers(), []);

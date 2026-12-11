@@ -828,31 +828,6 @@ export class FtpWorkspace {
     return null;
   }
 
-  // An SFTP transport stages a file privately. FTP can change permissions
-  // only once the file is there with its content: an empty one made private
-  // first could not be written again on a server that forbids overwriting.
-  // So limit a staged file that is more open than the one it replaces right
-  // after the transfer, before the files are read and compared, and do not
-  // put it in place if the server does not allow that. Returns its entry.
-  async #limitStaged(client, relative, target, staged, entry) {
-    const mode = target && client.modeFromListing ? client.modeFromListing(target) : null;
-    // Whether other accounts may read or write what they could not before.
-    const exposed = item => mode !== null && Boolean((client.modeFromListing(item) ?? 0) & ~mode & 0o066);
-    if (!exposed(entry)) return entry;
-    let refusal;
-    try { await client.chmod(staged, mode | 0o600); }
-    catch (error) {
-      // A reply is a refusal, which the check below reports.
-      if (typeof error?.code !== 'number') throw error;
-      refusal = error;
-    }
-    const limited = await this.#remoteEntry(client, staged);
-    if (exposed(limited)) {
-      throw new UserError(`Upload stopped before replacing ${relative}: other accounts on the server could access the new version, because the server does not let its permissions be limited to the current ones (${mode.toString(8).padStart(3, '0')}). The remote file was not changed.`, { cause: refusal });
-    }
-    return limited;
-  }
-
   async #stageAndRename(client, relative, preview) {
     // A listing catches a remote file that appeared, disappeared, or changed
     // size before any bytes are sent. A same-size change is caught by the
@@ -892,6 +867,31 @@ export class FtpWorkspace {
       }
       throw error;
     }
+  }
+
+  // An SFTP transport stages a file privately. FTP can change permissions
+  // only once the file is there with its content: an empty one made private
+  // first could not be written again on a server that forbids overwriting.
+  // So limit a staged file that is more open than the one it replaces right
+  // after the transfer, before the files are read and compared, and do not
+  // put it in place if the server does not allow that. Returns its entry.
+  async #limitStaged(client, relative, target, staged, entry) {
+    const mode = target && client.modeFromListing ? client.modeFromListing(target) : null;
+    // Whether other accounts may read or write what they could not before.
+    const exposed = item => mode !== null && Boolean((client.modeFromListing(item) ?? 0) & ~mode & 0o066);
+    if (!exposed(entry)) return entry;
+    let refusal;
+    try { await client.chmod(staged, mode | 0o600); }
+    catch (error) {
+      // A reply is a refusal, which the check below reports.
+      if (typeof error?.code !== 'number') throw error;
+      refusal = error;
+    }
+    const limited = await this.#remoteEntry(client, staged);
+    if (exposed(limited)) {
+      throw new UserError(`Upload stopped before replacing ${relative}: other accounts on the server could access the new version, because the server does not let its permissions be limited to the current ones (${mode.toString(8).padStart(3, '0')}). The remote file was not changed.`, { cause: refusal });
+    }
+    return limited;
   }
 }
 
