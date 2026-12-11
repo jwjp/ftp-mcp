@@ -509,11 +509,12 @@ test('excludes credential stores and agent configuration', () => {
     '.amazonq/mcp.json', '.continue/mcpServers/db.yaml', '.idea/workspace.xml', '.kiro/hooks/lint.json', '.kiro/settings/mcp.json',
     '.opencode/plugins/run.js', 'opencode.json', 'sub/opencode.jsonc', '.roo/mcp.json', '.windsurf/hooks.json', '.zed/tasks.json',
     '.github/hooks/session.json', 'app/.GitHub/Hooks/x.json',
-    '.aider.conf.yml', '.clinerules/hooks/PreToolUse', '.junie/mcp/mcp.json', '.qwen/settings.json', '.trae/mcp.json'
+    '.aider.conf.yml', '.clinerules/hooks/PreToolUse', '.junie/mcp/mcp.json', '.qwen/settings.json', '.trae/mcp.json',
+    '.yarnrc', '.yarnrc.yml', 'app/.YARNRC.yml', '.envrc', 'sub/.envrc'
   ]) {
     assert.throws(() => safePath(bad), /excluded/);
   }
-  for (const good of ['docs/claude.md', 'src/vscode.js', 'cursor.php', 'npmrc.example', '.github/workflows/test.yml', 'hooks/.github', 'src/hooks/useZed.js', 'idea.txt']) {
+  for (const good of ['docs/claude.md', 'src/vscode.js', 'cursor.php', 'npmrc.example', '.github/workflows/test.yml', 'hooks/.github', 'src/hooks/useZed.js', 'idea.txt', 'yarnrc.example', '.envrc.sample', 'envrc']) {
     assert.equal(safePath(good), good);
   }
 });
@@ -595,7 +596,7 @@ test('a download refused for a differing local file reads the remote file only w
     };
   });
   const local = path.join(root, 'a.txt');
-  const refusal = text => ({ message: `Local file differs. Its SHA-256 is ${hash(text)}; supply expectedLocalSha256 to replace it.` });
+  const refusal = text => ({ message: `Local file differs. Its SHA-256 is ${hash(text)}; replacing it discards the local changes. Tell the user, and pass this hash as expectedLocalSha256 only once they agree.` });
   // Another size: the listing is enough.
   await fs.writeFile(local, 'local');
   await assert.rejects(workspace.download('a.txt'), refusal('local'));
@@ -933,7 +934,7 @@ test('a recursive compare reports only what differs, through directories on both
   // Same-size files are taken as unchanged, and a directory on one side only
   // is reported itself, without its contents.
   assert.deepEqual(tree, {
-    path: '', localExists: true, remoteExists: true, truncated: false, nextCursor: null,
+    path: '', localExists: true, remoteExists: true, truncated: false, nextCursor: null, sameSizeSkipped: 4,
     entries: [
       { name: 'localdir', type: 'directory', status: 'localOnly', localBytes: null, remoteBytes: null },
       { name: 'remotedir', type: 'directory', status: 'remoteOnly', localBytes: null, remoteBytes: null },
@@ -1175,7 +1176,60 @@ test('compare hashes at most COMPARE_HASH_LIMIT same-size pairs per page', async
   const result = await workspace.compare('', '', true);
   assert.equal(reads, 20);
   assert.equal(result.hashLimited, true);
-  assert.deepEqual(result.entries.map(entry => entry.status), [...Array(20).fill('same'), ...Array(5).fill('sameSize')]);
+  // The page ends in front of the first unread file, and the cursor leads there.
+  assert.deepEqual(result.entries.map(entry => entry.status), Array(20).fill('same'));
+  assert.equal(result.truncated, true);
+  assert.equal(result.nextCursor, 'f19.txt');
+  const rest = await workspace.compare('', result.nextCursor, true);
+  assert.equal(reads, 25);
+  assert.equal(rest.hashLimited, false);
+  assert.equal(rest.truncated, false);
+  assert.deepEqual(rest.entries.map(entry => [entry.name, entry.status]), Array.from({ length: 5 }, (_, i) => [`f${20 + i}.txt`, 'same']));
+});
+
+test('compare reports same-size files it could not hash, and counts those a recursive call left out', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // big.bin is over the limit and differs in content; small.txt differs and
+  // can be read; equal.txt is the same on both sides.
+  const local = { 'dir/big.bin': 'aaaa', 'dir/small.txt': 'ab', 'dir/equal.txt': 'eq' };
+  for (const [name, content] of Object.entries(local)) {
+    await fs.mkdir(path.dirname(path.join(root, name)), { recursive: true });
+    await fs.writeFile(path.join(root, name), content);
+  }
+  const files = new Map([['dir/big.bin', Buffer.from('bbbb')], ['dir/small.txt', Buffer.from('xy')], ['dir/equal.txt', Buffer.from('eq')]]);
+  const fake = fakeClient(files);
+  const read = [];
+  const download = fake.downloadTo;
+  fake.downloadTo = (target, name) => { read.push(name); return download(target, name); };
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 3 }, () => fake);
+
+  // Recursive with hash: the file too large to read stays in the result as
+  // overLimit, and the call is complete; asking again would not read it.
+  const tree = await workspace.compare('', '', true, true);
+  assert.deepEqual(tree.entries.map(entry => [entry.name, entry.status]), [['dir/big.bin', 'overLimit'], ['dir/small.txt', 'differs']]);
+  assert.equal(tree.truncated, false);
+  assert.equal(tree.hashLimited, false);
+  assert.equal('sameSizeSkipped' in tree, false);
+  assert.equal(read.includes('dir/big.bin'), false);
+
+  // One level deep, the same file is overLimit too.
+  const page = await workspace.compare('dir', '', true);
+  assert.deepEqual(page.entries.map(entry => [entry.name, entry.status]), [['big.bin', 'overLimit'], ['equal.txt', 'same'], ['small.txt', 'differs']]);
+  assert.equal(page.hashLimited, false);
+  assert.equal(page.truncated, false);
+
+  // Recursive without hash: nothing differs in size, so the result is empty,
+  // and the count says three files, the large one too, were compared by size
+  // alone.
+  const sizes = await workspace.compare('', '', false, true);
+  assert.deepEqual(sizes.entries, []);
+  assert.equal(sizes.sameSizeSkipped, 3);
+
+  // One level deep without hash reports every entry as sameSize.
+  const plain = await workspace.compare('dir');
+  assert.equal('sameSizeSkipped' in plain, false);
+  assert.deepEqual(plain.entries.map(entry => entry.status), ['sameSize', 'sameSize', 'sameSize']);
 });
 
 // unix: whether the server's listing carries permission bits.

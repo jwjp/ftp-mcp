@@ -3,12 +3,16 @@ import path from 'node:path';
 
 // Version control, secrets, dependency trees, and agent, editor, or MCP
 // configuration that a downloaded file could use to run commands on this
-// machine. Mercurial's .hg/hgrc can define hooks that run commands.
+// machine. Mercurial's .hg/hgrc can define hooks that run commands. Yarn
+// runs the program that yarnPath (.yarnrc.yml) or yarn-path (.yarnrc) names.
+// direnv runs .envrc once the user allowed it, which a project already in
+// use may have, and the file often holds secrets as well.
 // Each of the agent and editor entries can start an MCP server, run a hook
 // or task, or load a plugin from the project folder.
 const DEFAULT_EXCLUDES = [
   '.git', '.hg', '.env', 'node_modules', 'vendor',
   '.ssh', '.netrc', '.git-credentials', '.htpasswd', '.npmrc', '.pypirc', '.pgpass',
+  '.yarnrc', '.yarnrc.yml', '.envrc',
   '.mcp.json', '.claude', '.codex', '.cursor', '.gemini', '.vscode',
   '.aider.conf.yml', '.amazonq', '.clinerules', '.continue', '.idea', '.junie', '.kiro', '.opencode', 'opencode.json', 'opencode.jsonc',
   '.qwen', '.roo', '.trae', '.windsurf', '.zed'
