@@ -36,7 +36,8 @@ const listOutput = z.object({
   })),
   truncated: z.boolean(),
   nextCursor: z.string().nullable(),
-  leftovers: z.array(z.string()).optional()
+  leftovers: z.array(z.string()).optional(),
+  hidden: z.number().optional()
 });
 const compareOutput = z.object({
   path: z.string(),
@@ -52,7 +53,9 @@ const compareOutput = z.object({
   truncated: z.boolean(),
   nextCursor: z.string().nullable(),
   hashLimited: z.boolean().optional(),
-  sameSizeSkipped: z.number().optional()
+  sameSizeSkipped: z.number().optional(),
+  localHidden: z.number().optional(),
+  remoteHidden: z.number().optional()
 });
 const readOutput = z.object({
   path: z.string(),
@@ -144,13 +147,13 @@ export function createServer(workspace) {
         : 'There are no delete or recursive sync tools.')
   });
   server.registerTool('remote_list', {
-    description: `List up to ${LIST_LIMIT} allowed entries in one remote directory, sorted by name. Use an empty path for the configured root. If truncated is true, pass nextCursor as cursor with the same path. leftovers, when present, names files an interrupted upload left in this directory, or that an upload running right now is using: .mcp-upload-* is a partial copy, and .mcp-backup-* is the previous version of a file whose replacement did not finish. These tools cannot read or remove them, so tell the user.`,
+    description: `List up to ${LIST_LIMIT} allowed entries in one remote directory, sorted by name. Use an empty path for the configured root. If truncated is true, pass nextCursor as cursor with the same path. leftovers, when present, names files an interrupted upload left in this directory, or that an upload running right now is using: .mcp-upload-* is a partial copy, and .mcp-backup-* is the previous version of a file whose replacement did not finish. These tools cannot read or remove them, so tell the user. hidden, when present, counts the other entries of the whole directory that these tools do not show: symlinks, excluded entries, and names they do not accept. A name missing from the list may be one of them, so do not conclude that it does not exist.`,
     inputSchema: z.object({ path: relativeInput.default(''), cursor: relativeInput.optional() }),
     outputSchema: listOutput,
     annotations: { readOnlyHint: true }
   }, tool('remote_list', workspace, ({ path, cursor }) => workspace.list(path, cursor)));
   server.registerTool('remote_compare', {
-    description: `Compare one local directory with its remote counterpart, one level deep, sorted by name, up to ${LIST_LIMIT} entries per page. Status is localOnly, remoteOnly, typeDiffers, both (directories), sizeDiffers, sizeUnknown, or sameSize. With hash true, up to ${COMPARE_HASH_LIMIT} same-size files per page are read and marked same or differs; when the budget runs out, the page ends in front of the next unread file with truncated true and hashLimited true, and nextCursor continues there. A same-size file over REMOTE_MAX_FILE_BYTES is never read and is marked overLimit: its contents were not compared. With recursive true it also descends into directories that exist on both sides and returns only the entries that differ, named by their path below the start: up to ${LIST_LIMIT} entries from up to ${COMPARE_TREE_DIRECTORIES} directory listings per call. A start path and cursor whose combined depth reaches about ${COMPARE_TREE_DIRECTORIES} may need more listings so the call can advance. Files of the same size are taken as unchanged unless hash is true, which reads up to ${COMPARE_HASH_LIMIT} of them per call; without hash, sameSizeSkipped counts the same-size files left out, whose contents were not compared. When a recursive call reaches a limit, truncated is true: pass nextCursor as cursor with the same path, hash and recursive to continue where it stopped. Changes nothing.`,
+    description: `Compare one local directory with its remote counterpart, one level deep, sorted by name, up to ${LIST_LIMIT} entries per page. Status is localOnly, remoteOnly, typeDiffers, both (directories), sizeDiffers, sizeUnknown, or sameSize. With hash true, up to ${COMPARE_HASH_LIMIT} same-size files per page are read and marked same or differs; when the budget runs out, the page ends in front of the next unread file with truncated true and hashLimited true, and nextCursor continues there. A same-size file over REMOTE_MAX_FILE_BYTES is never read and is marked overLimit: its contents were not compared. With recursive true it also descends into directories that exist on both sides and returns only the entries that differ, named by their path below the start: up to ${LIST_LIMIT} entries from up to ${COMPARE_TREE_DIRECTORIES} directory listings per call. A start path and cursor whose combined depth reaches about ${COMPARE_TREE_DIRECTORIES} may need more listings so the call can advance. Files of the same size are taken as unchanged unless hash is true, which reads up to ${COMPARE_HASH_LIMIT} of them per call; without hash, sameSizeSkipped counts the same-size files left out, whose contents were not compared. When a recursive call reaches a limit, truncated is true: pass nextCursor as cursor with the same path, hash and recursive to continue where it stopped. localHidden and remoteHidden, when present, count the entries on each side that are left out as symlinks, excluded entries, or names these tools do not accept: in the whole directory, or with recursive in the directories this call examined for the first time. localOnly or remoteOnly may then mean that the other side has a hidden entry of that name. Changes nothing.`,
     inputSchema: z.object({ path: relativeInput.default(''), cursor: relativeInput.optional(), hash: z.boolean().default(false), recursive: z.boolean().default(false) }),
     outputSchema: compareOutput,
     annotations: { readOnlyHint: true }

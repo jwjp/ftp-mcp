@@ -229,7 +229,8 @@ export class FtpWorkspace {
     return parts.slice(existing, -1).map((_, i) => parts.slice(0, existing + i + 1).join('/'));
   }
 
-  // The entries of a listing of `relative` that the tools may see.
+  // The entries of a listing of `relative` that the tools may see. The rest
+  // are symlinks, excluded entries, and names the tools do not accept.
   #visible(relative, listing) {
     return listing.filter(item => !item.name.includes('/') && item.type !== FileType.SymbolicLink && !safeExcluded(relative, item.name, this.config.extra));
   }
@@ -246,7 +247,11 @@ export class FtpWorkspace {
       // version of the target under a backup name. The tools exclude both, so
       // without this nobody would learn that they exist.
       const leftovers = listing.filter(item => item.type === FileType.File && isRemoteTransferFile(item.name)).map(item => item.name).sort();
-      const allowed = this.#visible(relative, listing).filter(item => item.name > cursor).sort((a, b) => byName(a.name, b.name));
+      const visible = this.#visible(relative, listing);
+      // Counted for the whole directory, like the leftovers, on every page.
+      // Without it a file the tools cannot show looks like one that is gone.
+      const hidden = listing.length - visible.length - leftovers.length;
+      const allowed = visible.filter(item => item.name > cursor).sort((a, b) => byName(a.name, b.name));
       const page = allowed.slice(0, LIST_LIMIT);
       const truncated = allowed.length > LIST_LIMIT;
       return {
@@ -254,12 +259,14 @@ export class FtpWorkspace {
         entries: page.map(item => ({ name: item.name, type: item.type === FileType.Directory ? 'directory' : 'file', size: Number.isFinite(item.size) ? item.size : null, modifiedAt: item.modifiedAt?.toISOString() ?? null })),
         truncated,
         nextCursor: truncated ? page.at(-1).name : null,
-        ...(leftovers.length ? { leftovers } : {})
+        ...(leftovers.length ? { leftovers } : {}),
+        ...(hidden ? { hidden } : {})
       };
     });
   }
 
-  // Allowed entries of one local directory, or null if it does not exist.
+  // Allowed entries of one local directory by name, and how many others it
+  // has (hidden). The entries are null if the directory does not exist.
   // Reading the names is quick; the sizes are what takes time in a large
   // directory. `sized` false leaves them out, for #localSizes to fill in
   // for the names a caller goes on to use.
@@ -268,7 +275,7 @@ export class FtpWorkspace {
     let dirents;
     try { dirents = await fs.readdir(directory, { withFileTypes: true }); }
     catch (error) {
-      if (error.code === 'ENOENT') return null;
+      if (error.code === 'ENOENT') return { entries: null, hidden: 0 };
       if (error.code === 'ENOTDIR') throw new UserError('Local path is not a directory.');
       throw error;
     }
@@ -280,7 +287,7 @@ export class FtpWorkspace {
       entries.set(dirent.name, { type: dirent.isFile() ? 'file' : 'directory', size: null, directory });
     }
     if (sized) await this.#localSizes(entries, entries.keys());
-    return entries;
+    return { entries, hidden: dirents.length - entries.size };
   }
 
   // Fill in the sizes of the named local files. A directory entry has no
@@ -296,15 +303,18 @@ export class FtpWorkspace {
     }
   }
 
-  // The entries of one remote directory that the tools may see, by name.
+  // The entries of one remote directory that the tools may see, by name, and
+  // how many others it has (hidden).
   async #remoteEntries(client, relative) {
-    const remote = new Map();
-    for (const item of this.#visible(relative, await client.list(relative || '.'))) {
+    const entries = new Map();
+    const listing = await client.list(relative || '.');
+    const visible = this.#visible(relative, listing);
+    for (const item of visible) {
       // A directory's listed size (often 4096) says nothing about its contents.
       const directory = item.type === FileType.Directory;
-      remote.set(item.name, { type: directory ? 'directory' : 'file', size: !directory && Number.isFinite(item.size) ? item.size : null });
+      entries.set(item.name, { type: directory ? 'directory' : 'file', size: !directory && Number.isFinite(item.size) ? item.size : null });
     }
-    return remote;
+    return { entries, hidden: listing.length - visible.length };
   }
 
   // How one name differs between a local and a remote directory, judged by
@@ -331,11 +341,19 @@ export class FtpWorkspace {
     // One level deep, a page shows 200 names of a directory that may hold
     // many more, and every page reads the directory again. Only the names
     // on the page then need their sizes.
-    const local = await this.#localEntries(relative, recursive);
+    const { entries: local, hidden: localStart } = await this.#localEntries(relative, recursive);
     return this.withClient(async client => {
       const found = relative ? await this.entry(client, relative) : { type: FileType.Directory };
       if (found && found.type !== FileType.Directory) throw new UserError('Remote path is not a directory.');
-      const remote = found ? await this.#remoteEntries(client, relative) : null;
+      const { entries: remote, hidden: remoteStart } = found ? await this.#remoteEntries(client, relative) : { entries: null, hidden: 0 };
+      // Entries the tools cannot show, so that a side which lacks a name is
+      // not taken to lack the file. One level deep they are those of the
+      // directory, on every page. A recursive call adds up the directories
+      // it examines for the first time, so that the calls of one compare
+      // count each directory once.
+      const counted = !recursive || !cursor;
+      let localHidden = counted ? localStart : 0;
+      let remoteHidden = counted ? remoteStart : 0;
       const sorted = (mine, theirs) => [...new Set([...(mine?.keys() ?? []), ...(theirs?.keys() ?? [])])].sort(byName);
       let hashed = 0;
       let hashLimited = false;
@@ -395,7 +413,13 @@ export class FtpWorkspace {
                 fresh = true;
               }
               directories++;
-              await walk(shown, await this.#localEntries(child), await this.#remoteEntries(client, child), below);
+              const mineBelow = await this.#localEntries(child);
+              const theirsBelow = await this.#remoteEntries(client, child);
+              if (!below) {
+                localHidden += mineBelow.hidden;
+                remoteHidden += theirsBelow.hidden;
+              }
+              await walk(shown, mineBelow.entries, theirsBelow.entries, below);
               if (truncated) return;
             } else {
               if (!await settle(entry, child)) return stop(shown);
@@ -442,7 +466,9 @@ export class FtpWorkspace {
         nextCursor,
         // An empty result then says how much of it rests on sizes alone.
         ...(recursive && !hash ? { sameSizeSkipped } : {}),
-        ...(hash ? { hashLimited } : {})
+        ...(hash ? { hashLimited } : {}),
+        ...(localHidden ? { localHidden } : {}),
+        ...(remoteHidden ? { remoteHidden } : {})
       };
     });
   }

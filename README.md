@@ -136,6 +136,8 @@ For several files, `remote_preview_upload_batch({"paths":["src/a.php","src/b.php
 
 Each tool declares an output schema and returns its result as `structuredContent`, with the same JSON in a text block for clients that read only text. `remote_read` puts the file's text in a second text block of its own, unescaped, after the JSON of its other fields. A listed `size` is `null` when the server's listing gives none.
 
+The tools leave out symlinks, excluded entries, and names they do not accept, such as `a:b.txt`. So that such a file is not taken for missing, `remote_list` gives their number as `hidden`, and `remote_compare` as `localHidden` and `remoteHidden`. The number is for the whole directory, not the page, and the field is absent when there are none. A recursive compare counts the directories each call examines for the first time, so adding up the calls gives the total. The files that `remote_list` names as `leftovers` are not in `hidden`.
+
 ### Comparing a directory
 
 Call `remote_compare({"path":"src"})`. It compares one local directory with its remote counterpart, one level deep, and gives each entry a status:

@@ -305,7 +305,11 @@ async function verify() {
   }
 
   // Symlinks are neither listed nor followed.
-  const listed = (await workspace.list('')).entries.map(entry => entry.name);
+  // They are counted, and a server that lists "." and ".." adds nothing.
+  const { entries, hidden } = await workspace.list('');
+  assert.equal(hidden, 2);
+  assert.equal((await workspace.compare('')).remoteHidden, 2);
+  const listed = entries.map(entry => entry.name);
   assert.deepEqual(listed.filter(name => name.startsWith('link')), []);
   await fs.writeFile(`${local}/link.txt`, 'overwrite attempt');
   for (const attempt of [
