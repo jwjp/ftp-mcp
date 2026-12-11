@@ -51,6 +51,12 @@ EOF
   vsftpd /tmp/vsftpd-tls.conf &
   wait_for 2122
   verify_ftps 2122 overwrite
+  # A third instance that refuses SITE CHMOD.
+  sed 's/^listen_port=.*/listen_port=2123/' /tmp/vsftpd.conf > /tmp/vsftpd-fixed.conf
+  echo chmod_enable=NO >> /tmp/vsftpd-fixed.conf
+  vsftpd /tmp/vsftpd-fixed.conf &
+  wait_for 2123
+  verify ftp 2123 fixed
 elif command -v proftpd >/dev/null; then
   sed -i 's/^Port.*/Port 2121/' /etc/proftpd/proftpd.conf
   proftpd -n &

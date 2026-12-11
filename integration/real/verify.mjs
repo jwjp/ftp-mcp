@@ -6,7 +6,7 @@
 //   overwrite: the server renames over an existing file.
 //   refuse:    the server rejects that rename (FTP only), so a replacement
 //              moves the original aside first.
-//   fixed:     the server refuses every permission change (SFTP only).
+//   fixed:     the server refuses every permission change.
 //   new file mode: what the server's umask gives a new file, in octal
 //              (default 644).
 import assert from 'node:assert/strict';
@@ -266,6 +266,23 @@ async function verify() {
   assert.equal(await read(`${remote}/target.txt`), 'new content');
   assert.equal(await modeOf(`${remote}/target.txt`), 0o600);
 
+  // The staged file is as private as its target while it is verified.
+  const modes = [];
+  const observed = new FtpWorkspace(config, () => {
+    const client = createTransport(config);
+    const download = client.downloadTo.bind(client);
+    client.downloadTo = async (sink, name) => {
+      if (name.startsWith('.mcp-upload-')) modes.push(await modeOf(`${remote}/${name}`));
+      return download(sink, name);
+    };
+    return client;
+  });
+  await fs.writeFile(`${local}/target.txt`, 'watched it!');
+  const watched = await observed.previewUpload('target.txt');
+  assert.equal((await observed.upload('target.txt', watched.uploadToken)).warning, undefined);
+  await observed.close();
+  assert.deepEqual(modes, [0o600]);
+
   // Another writer changes the target after the preview without changing its
   // size. The upload must detect the new content before replacing the target.
   await fs.writeFile(`${local}/target.txt`, 'local edit?');
@@ -343,7 +360,7 @@ async function verifyFixedModes() {
   own();
   for (const name of ['private.txt', 'public.txt', 'fresh.txt']) await fs.writeFile(`${local}/${name}`, `new ${name}`);
 
-  await assert.rejects(put('private.txt'), /before sending any content.*private\.txt.*\(600\)/);
+  await assert.rejects(put('private.txt'), /Upload stopped before .*private\.txt.*\(600\)/);
   assert.equal(await read(`${remote}/private.txt`), 'old secret');
   assert.equal(await modeOf(`${remote}/private.txt`), 0o600);
   assert.deepEqual(await leftovers(), []);
