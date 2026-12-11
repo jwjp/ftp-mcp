@@ -42,6 +42,14 @@ async function writeAll(handle, chunk) {
   }
 }
 
+// A client that gave up on a call, or whose user stopped it, gets no answer
+// to it and may go on to try again. Stop then, but only between requests and
+// before a change takes effect: cutting a request off would leave its result
+// unknown and cost the connection that cleans up.
+function stopIfCancelled(signal) {
+  if (signal?.aborted) throw new UserError('Cancelled by the client.');
+}
+
 const byName = (a, b) => a < b ? -1 : Number(a > b);
 
 // A preview's token works once, within ten minutes, for the path it was
@@ -106,8 +114,12 @@ export class FtpWorkspace {
     this.pendingWrite = Promise.resolve();
   }
 
-  #withWrite(action) {
-    const operation = this.pendingWrite.then(action);
+  // An operation cancelled while it waits for its turn never starts.
+  #withWrite(action, signal) {
+    const operation = this.pendingWrite.then(() => {
+      stopIfCancelled(signal);
+      return action();
+    });
     this.pendingWrite = operation.catch(() => {});
     return operation;
   }
@@ -115,8 +127,11 @@ export class FtpWorkspace {
   // One remote connection serves one operation at a time: an FTP control
   // connection cannot run two commands at once, and a shared SFTP session
   // would interleave a listing with an upload's verification.
-  withClient(action) {
-    const operation = this.#clientQueue.then(() => this.#useClient(action));
+  withClient(action, signal) {
+    const operation = this.#clientQueue.then(() => {
+      stopIfCancelled(signal);
+      return this.#useClient(action);
+    });
     this.#clientQueue = operation.catch(() => {});
     return operation;
   }
@@ -234,7 +249,7 @@ export class FtpWorkspace {
     return listing.filter(item => !item.name.includes('/') && item.type !== FileType.SymbolicLink && !safeExcluded(relative, item.name, this.config.extra));
   }
 
-  async list(relative = '', cursor = '') {
+  async list(relative = '', cursor = '', signal) {
     relative = safePath(relative, this.config.extra, { allowRoot: true });
     return this.withClient(async client => {
       if (relative) {
@@ -256,7 +271,7 @@ export class FtpWorkspace {
         nextCursor: truncated ? page.at(-1).name : null,
         ...(leftovers.length ? { leftovers } : {})
       };
-    });
+    }, signal);
   }
 
   // Allowed entries of one local directory, or null if it does not exist.
@@ -326,7 +341,7 @@ export class FtpWorkspace {
   // into directories that exist on both sides and reports only what differs.
   // A page's cursor is the last name it showed. A recursive call's cursor is
   // the path it stopped in front of, which the next call examines first.
-  async compare(relative = '', cursor = '', hash = false, recursive = false) {
+  async compare(relative = '', cursor = '', hash = false, recursive = false, signal) {
     relative = safePath(relative, this.config.extra, { allowRoot: true });
     // One level deep, a page shows 200 names of a directory that may hold
     // many more, and every page reads the directory again. Only the names
@@ -356,6 +371,7 @@ export class FtpWorkspace {
           hashLimited = true;
           return false;
         }
+        stopIfCancelled(signal);
         hashed++;
         const [localFile, remoteFile] = [await this.localFile(child), await this.readRemote(client, child)];
         entry.status = localFile.sha256 === remoteFile?.sha256 ? 'same' : 'differs';
@@ -394,6 +410,7 @@ export class FtpWorkspace {
                 if (directories >= COMPARE_TREE_DIRECTORIES && fresh) return stop(shown);
                 fresh = true;
               }
+              stopIfCancelled(signal);
               directories++;
               await walk(shown, await this.#localEntries(child), await this.#remoteEntries(client, child), below);
               if (truncated) return;
@@ -444,7 +461,7 @@ export class FtpWorkspace {
         ...(recursive && !hash ? { sameSizeSkipped } : {}),
         ...(hash ? { hashLimited } : {})
       };
-    });
+    }, signal);
   }
 
   async #remoteEntry(client, relative) {
@@ -526,7 +543,7 @@ export class FtpWorkspace {
     return { file, sha256: hash.digest('hex'), bytes, mode };
   }
 
-  async download(relative, expectedLocalSha256) {
+  async download(relative, expectedLocalSha256, signal) {
     relative = safePath(relative, this.config.extra);
     return this.#withWrite(() => this.withClient(async client => {
       const entry = await this.#remoteEntry(client, relative);
@@ -562,6 +579,7 @@ export class FtpWorkspace {
           if (latest.sha256 !== local.sha256) {
             throw new UserError('Local file changed during download; retry after reviewing it.');
           }
+          stopIfCancelled(signal);
           if (latest.mode !== undefined && process.platform !== 'win32') await fs.chmod(temp, latest.mode);
           await fs.rename(temp, local.file);
           return { path: relative, status: 'downloaded', ...remote };
@@ -576,17 +594,17 @@ export class FtpWorkspace {
       try { await fs.rm(temp, { force: true }); }
       catch { return { ...unchanged, warning: `Temporary local file may remain at ${path.basename(temp)}; remove it manually.` }; }
       return unchanged;
-    }));
+    }, signal), signal);
   }
 
-  async previewUpload(relative) {
+  async previewUpload(relative, signal) {
     relative = safePath(relative, this.config.extra);
     const local = await this.localFile(relative);
     if (local.sha256 === null) throw new UserError('Local file does not exist.');
     return this.withClient(async client => {
       const { changed, record, shown } = await this.#preview(client, relative, local);
       return { ...shown, uploadToken: changed ? issue(this.previews, record) : null };
-    });
+    }, signal);
   }
 
   // What an upload of one file would do, as stored for the upload (record)
@@ -608,7 +626,7 @@ export class FtpWorkspace {
   }
 
   // Preview several named files and issue one token for those that differ.
-  async previewUploadBatch(paths) {
+  async previewUploadBatch(paths, signal) {
     if (!Array.isArray(paths) || paths.length < 1 || paths.length > UPLOAD_BATCH_LIMIT) {
       throw new UserError(`Name between 1 and ${UPLOAD_BATCH_LIMIT} files.`);
     }
@@ -631,6 +649,7 @@ export class FtpWorkspace {
     return this.withClient(async client => {
       const previews = [];
       for (const [index, relative] of relatives.entries()) {
+        stopIfCancelled(signal);
         previews.push(await named(relative, () => this.#preview(client, relative, locals[index])));
       }
       const changed = previews.filter(preview => preview.changed);
@@ -639,16 +658,16 @@ export class FtpWorkspace {
         uploadToken: changed.length ? issue(this.previews, { files: changed.map(preview => preview.record) }) : null,
         files: previews.map(preview => preview.shown)
       };
-    });
+    }, signal);
   }
 
-  async upload(relative, token) {
+  async upload(relative, token, signal) {
     relative = safePath(relative, this.config.extra);
     return this.#withWrite(() => {
       if (this.previews.get(token)?.files) throw new UserError('This token is for several files; pass it to remote_upload_batch.');
       const preview = redeem(this.previews, token, relative, 'remote_preview_upload');
-      return this.#commitUpload(relative, preview);
-    });
+      return this.#commitUpload(relative, preview, signal);
+    }, signal);
   }
 
   // Upload the files of one batch preview in order. A file that fails stops
@@ -656,7 +675,7 @@ export class FtpWorkspace {
   // complete uploads and stay. The error says so in words and, as details,
   // in the shape of a result, so a client need not take paths out of a
   // sentence.
-  async uploadBatch(token) {
+  async uploadBatch(token, signal) {
     return this.#withWrite(async () => {
       if (this.previews.has(token) && !this.previews.get(token).files) throw new UserError('This token is for one file; pass it to remote_upload with its path.');
       const batch = redeem(this.previews, token, undefined, 'remote_preview_upload_batch');
@@ -666,7 +685,7 @@ export class FtpWorkspace {
       const created = new Set();
       for (const [index, file] of batch.files.entries()) {
         try {
-          const result = await this.#commitUpload(file.relative, { ...file, createDirectories: file.createDirectories.filter(directory => !created.has(directory)) });
+          const result = await this.#commitUpload(file.relative, { ...file, createDirectories: file.createDirectories.filter(directory => !created.has(directory)) }, signal);
           for (const directory of result.createdDirectories ?? []) created.add(directory);
           uploaded.push(result);
         } catch (error) {
@@ -680,14 +699,14 @@ export class FtpWorkspace {
         }
       }
       return { status: 'uploaded', files: uploaded };
-    });
+    }, signal);
   }
 
   // The text of one remote file, read without writing anything locally:
   // the remote version to look at when the local file differs. Only UTF-8
   // text within READ_LIMIT_BYTES; the text is exact, byte order mark and
   // line endings included, so an edit made from it can be uploaded as is.
-  async read(relative) {
+  async read(relative, signal) {
     relative = safePath(relative, this.config.extra);
     const limit = Math.min(READ_LIMIT_BYTES, this.config.maxBytes);
     const tooLarge = `Remote file is larger than ${limit} bytes, the most remote_read returns; use remote_download.`;
@@ -703,22 +722,22 @@ export class FtpWorkspace {
       catch { text = null; }
       if (text === null || text.includes(String.fromCharCode(0))) throw new UserError('Remote file is not UTF-8 text; use remote_download.');
       return { path: relative, ...remote, text };
-    });
+    }, signal);
   }
 
   // Deletion is off unless REMOTE_ALLOW_DELETE is set. The preview hashes the
   // remote file, and the token deletes only that version of it.
-  async previewDelete(relative) {
+  async previewDelete(relative, signal) {
     if (!this.config.allowDelete) throw new UserError('Remote deletion is disabled; set REMOTE_ALLOW_DELETE=true to enable it.');
     relative = safePath(relative, this.config.extra);
     return this.withClient(async client => {
       const remote = await this.readRemote(client, relative);
       if (!remote) throw new UserError('Remote file does not exist.');
       return { path: relative, ...remote, deleteToken: issue(this.deletions, { relative, ...remote }) };
-    });
+    }, signal);
   }
 
-  async delete(relative, token) {
+  async delete(relative, token, signal) {
     if (!this.config.allowDelete) throw new UserError('Remote deletion is disabled; set REMOTE_ALLOW_DELETE=true to enable it.');
     relative = safePath(relative, this.config.extra);
     return this.#withWrite(() => {
@@ -728,17 +747,18 @@ export class FtpWorkspace {
         // still change the file between this check and the deletion.
         const current = await this.readRemote(client, relative);
         if (current?.sha256 !== preview.sha256) throw new UserError('Remote file changed since the preview.');
+        stopIfCancelled(signal);
         await client.remove(relative);
         let remaining;
         try { remaining = await this.entry(client, relative); }
         catch { throw new UserError('Delete was sent, but it could not be confirmed; list the directory before retrying.'); }
         if (remaining) throw new UserError('Remote file is still present after the delete; inspect it before retrying.');
         return { path: relative, status: 'deleted', sha256: preview.sha256, bytes: preview.bytes };
-      });
-    });
+      }, signal);
+    }, signal);
   }
 
-  async #commitUpload(relative, preview) {
+  async #commitUpload(relative, preview, signal) {
     const local = await this.localFile(relative);
     if (local.sha256 !== preview.localSha256) throw new UserError('Local file changed since the preview.');
     return this.withClient(async client => {
@@ -762,7 +782,7 @@ export class FtpWorkspace {
       let stagedFile;
       let permissionWarning;
       try {
-        ({ backup, stagedFile, permissionWarning } = await this.#stageAndRename(client, relative, preview));
+        ({ backup, stagedFile, permissionWarning } = await this.#stageAndRename(client, relative, preview, signal));
       } catch (error) {
         // Nothing was renamed into place, so the new directories hold no file
         // of this upload. Remove them so the remote tree is as it was.
@@ -789,7 +809,7 @@ export class FtpWorkspace {
         ...(created.length ? { createdDirectories: created } : {}),
         ...(warning ? { warning } : {})
       };
-    });
+    }, signal);
   }
 
   // Remove directories this upload created, innermost first. RMD and SFTP
@@ -828,7 +848,7 @@ export class FtpWorkspace {
     return null;
   }
 
-  async #stageAndRename(client, relative, preview) {
+  async #stageAndRename(client, relative, preview, signal) {
     // A listing catches a remote file that appeared, disappeared, or changed
     // size before any bytes are sent. A same-size change is caught by the
     // full comparison right before the rename.
@@ -847,6 +867,7 @@ export class FtpWorkspace {
         source.destroy();
         await handle.close();
       }
+      stopIfCancelled(signal);
       const stagedEntry = await this.#remoteEntry(client, staged);
       const stagedFile = stagedEntry ? await this.#readRemote(client, staged, stagedEntry) : null;
       if (stagedFile?.sha256 !== preview.localSha256) throw new UserError('Staged upload verification failed.');
@@ -856,6 +877,8 @@ export class FtpWorkspace {
       const latestRemote = targetEntry ? await this.#readRemote(client, relative, targetEntry) : null;
       if ((latestRemote?.sha256 ?? null) !== preview.remoteSha256) throw new UserError('Remote file changed during upload.');
       const permissionWarning = await this.#setMode(client, relative, latestRemote ? { relative, entry: targetEntry } : null, { relative: staged, entry: stagedEntry });
+      // The last point to stop at: the rename puts the new file in place.
+      stopIfCancelled(signal);
       const backup = await client.rename(staged, relative, latestRemote !== null);
       return { backup, stagedFile, permissionWarning };
     } catch (error) {

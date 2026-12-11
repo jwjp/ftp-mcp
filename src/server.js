@@ -118,9 +118,13 @@ export function redact(text, secrets) {
 }
 
 function tool(name, workspace, fn, format = result) {
-  return async args => {
-    try { return format(await fn(args)); }
+  return async (args, context) => {
+    const signal = context?.mcpReq?.signal;
+    try { return format(await fn(args, signal)); }
     catch (error) {
+      // The client drops the answer to a call it cancelled, so the log is
+      // the only place that says how far it came.
+      if (signal?.aborted && error instanceof UserError) console.error(`[ftp-workspace-mcp] ${name}: ${error.message}`);
       // stderr is the MCP client's log, not the conversation. A message for
       // the user may wrap an unexpected error, whose text belongs there too.
       const unexpected = error instanceof UserError ? error.cause : error;
@@ -148,49 +152,49 @@ export function createServer(workspace) {
     inputSchema: z.object({ path: relativeInput.default(''), cursor: relativeInput.optional() }),
     outputSchema: listOutput,
     annotations: { readOnlyHint: true }
-  }, tool('remote_list', workspace, ({ path, cursor }) => workspace.list(path, cursor)));
+  }, tool('remote_list', workspace, ({ path, cursor }, signal) => workspace.list(path, cursor, signal)));
   server.registerTool('remote_compare', {
     description: `Compare one local directory with its remote counterpart, one level deep, sorted by name, up to ${LIST_LIMIT} entries per page. Status is localOnly, remoteOnly, typeDiffers, both (directories), sizeDiffers, sizeUnknown, or sameSize. With hash true, up to ${COMPARE_HASH_LIMIT} same-size files per page are read and marked same or differs; when the budget runs out, the page ends in front of the next unread file with truncated true and hashLimited true, and nextCursor continues there. A same-size file over REMOTE_MAX_FILE_BYTES is never read and is marked overLimit: its contents were not compared. With recursive true it also descends into directories that exist on both sides and returns only the entries that differ, named by their path below the start: up to ${LIST_LIMIT} entries from up to ${COMPARE_TREE_DIRECTORIES} directory listings per call. A start path and cursor whose combined depth reaches about ${COMPARE_TREE_DIRECTORIES} may need more listings so the call can advance. Files of the same size are taken as unchanged unless hash is true, which reads up to ${COMPARE_HASH_LIMIT} of them per call; without hash, sameSizeSkipped counts the same-size files left out, whose contents were not compared. When a recursive call reaches a limit, truncated is true: pass nextCursor as cursor with the same path, hash and recursive to continue where it stopped. Changes nothing.`,
     inputSchema: z.object({ path: relativeInput.default(''), cursor: relativeInput.optional(), hash: z.boolean().default(false), recursive: z.boolean().default(false) }),
     outputSchema: compareOutput,
     annotations: { readOnlyHint: true }
-  }, tool('remote_compare', workspace, ({ path, cursor, hash, recursive }) => workspace.compare(path, cursor, hash, recursive)));
+  }, tool('remote_compare', workspace, ({ path, cursor, hash, recursive }, signal) => workspace.compare(path, cursor, hash, recursive, signal)));
   server.registerTool('remote_read', {
     description: `Return the text of one remote file without writing anything locally, for example to see the remote version of a file whose local copy differs before merging the two. Only UTF-8 text up to ${READ_LIMIT_BYTES / 1024} KiB; a larger or binary file is refused, and remote_download handles it. The text is exact, with its line endings and any byte order mark. sha256 and bytes describe the remote file. Changes nothing.`,
     inputSchema: z.object({ path: relativeInput }),
     outputSchema: readOutput,
     annotations: { readOnlyHint: true }
-  }, tool('remote_read', workspace, ({ path }) => workspace.read(path), readResult));
+  }, tool('remote_read', workspace, ({ path }, signal) => workspace.read(path, signal), readResult));
   server.registerTool('remote_download', {
     description: 'Download one remote file into the configured local root. An existing local file that differs is replaced only when its current SHA-256 is passed as expectedLocalSha256; without it the call is refused and names that hash. Replacing a local file that has changes of its own discards them, so tell the user before passing it. A listed remote size other than the local one counts as differing without reading the remote file.',
     inputSchema: z.object({ path: relativeInput, expectedLocalSha256: sha256.optional() }),
     outputSchema: downloadOutput,
     annotations: { readOnlyHint: false }
-  }, tool('remote_download', workspace, ({ path, expectedLocalSha256 }) => workspace.download(path, expectedLocalSha256)));
+  }, tool('remote_download', workspace, ({ path, expectedLocalSha256 }, signal) => workspace.download(path, expectedLocalSha256, signal)));
   server.registerTool('remote_preview_upload', {
     description: 'Compare one local file with its remote counterpart and issue a short-lived token if upload is needed. createDirectories lists the missing remote parent directories the upload would create.',
     inputSchema: z.object({ path: relativeInput }),
     outputSchema: previewOutput,
     annotations: { readOnlyHint: true }
-  }, tool('remote_preview_upload', workspace, ({ path }) => workspace.previewUpload(path)));
+  }, tool('remote_preview_upload', workspace, ({ path }, signal) => workspace.previewUpload(path, signal)));
   server.registerTool('remote_upload', {
     description: 'Upload exactly one file after preview, first creating the remote directories the preview listed. Reject changed local or remote content and verify uploaded bytes. Replacement may not be atomic.',
     inputSchema: z.object({ path: relativeInput, uploadToken: z.string().uuid() }),
     outputSchema: uploadOutput,
     annotations: { readOnlyHint: false, destructiveHint: true }
-  }, tool('remote_upload', workspace, ({ path, uploadToken }) => workspace.upload(path, uploadToken)));
+  }, tool('remote_upload', workspace, ({ path, uploadToken }, signal) => workspace.upload(path, uploadToken, signal)));
   server.registerTool('remote_preview_upload_batch', {
     description: `Compare up to ${UPLOAD_BATCH_LIMIT} local files with their remote counterparts and issue one short-lived token for uploading those that differ. Each entry of files reads like a remote_preview_upload result. Lists files explicitly; there is no directory sync.`,
     inputSchema: z.object({ paths: z.array(relativeInput).min(1).max(UPLOAD_BATCH_LIMIT) }),
     outputSchema: batchPreviewOutput,
     annotations: { readOnlyHint: true }
-  }, tool('remote_preview_upload_batch', workspace, ({ paths }) => workspace.previewUploadBatch(paths)));
+  }, tool('remote_preview_upload_batch', workspace, ({ paths }, signal) => workspace.previewUploadBatch(paths, signal)));
   server.registerTool('remote_upload_batch', {
     description: 'Upload the changed files of one remote_preview_upload_batch, one after another, each checked and verified like remote_upload. Stops at the first file that fails: the error names the files uploaded before it, the reason, and the files not attempted, and its structured content has status stopped with the same in files, failed, and notAttempted. Uploaded files stay uploaded.',
     inputSchema: z.object({ uploadToken: z.string().uuid() }),
     outputSchema: batchUploadOutput,
     annotations: { readOnlyHint: false, destructiveHint: true }
-  }, tool('remote_upload_batch', workspace, ({ uploadToken }) => workspace.uploadBatch(uploadToken)));
+  }, tool('remote_upload_batch', workspace, ({ uploadToken }, signal) => workspace.uploadBatch(uploadToken, signal)));
   // Registered only when REMOTE_ALLOW_DELETE=true, so a client never sees
   // the tools unless the user turned deletion on.
   if (workspace.config?.allowDelete) {
@@ -199,13 +203,13 @@ export function createServer(workspace) {
       inputSchema: z.object({ path: relativeInput }),
       outputSchema: deletePreviewOutput,
       annotations: { readOnlyHint: true }
-    }, tool('remote_preview_delete', workspace, ({ path }) => workspace.previewDelete(path)));
+    }, tool('remote_preview_delete', workspace, ({ path }, signal) => workspace.previewDelete(path, signal)));
     server.registerTool('remote_delete', {
       description: 'Delete exactly one remote file after remote_preview_delete, only if its content still matches the preview. Use only when the user asked for the deletion. Directories are never deleted.',
       inputSchema: z.object({ path: relativeInput, deleteToken: z.string().uuid() }),
       outputSchema: deleteOutput,
       annotations: { readOnlyHint: false, destructiveHint: true }
-    }, tool('remote_delete', workspace, ({ path, deleteToken }) => workspace.delete(path, deleteToken)));
+    }, tool('remote_delete', workspace, ({ path, deleteToken }, signal) => workspace.delete(path, deleteToken, signal)));
   }
   return server;
 }
