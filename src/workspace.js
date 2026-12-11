@@ -867,10 +867,10 @@ export class FtpWorkspace {
         source.destroy();
         await handle.close();
       }
-      stopIfCancelled(signal);
       const stagedEntry = await this.#remoteEntry(client, staged);
       const stagedFile = stagedEntry ? await this.#readRemote(client, staged, stagedEntry) : null;
       if (stagedFile?.sha256 !== preview.localSha256) throw new UserError('Staged upload verification failed.');
+      stopIfCancelled(signal);
       const latestLocal = await this.localFile(relative);
       if (latestLocal.sha256 !== preview.localSha256) throw new UserError('Local file changed during upload.');
       const targetEntry = await this.#remoteEntry(client, relative);
