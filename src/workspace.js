@@ -339,10 +339,19 @@ export class FtpWorkspace {
       const sorted = (mine, theirs) => [...new Set([...(mine?.keys() ?? []), ...(theirs?.keys() ?? [])])].sort(byName);
       let hashed = 0;
       let hashLimited = false;
+      // Same-size files a recursive call without hash left out of its result.
+      let sameSizeSkipped = 0;
       // Read both copies of a same-size file, while the hash budget lasts.
-      // False if the file was left unread because the budget is spent.
+      // False if the file was left unread because the budget is spent. A file
+      // over REMOTE_MAX_FILE_BYTES is never read: it becomes overLimit, and
+      // since a later call would not read it either, it costs no budget and
+      // is no reason to stop.
       const settle = async (entry, child) => {
-        if (!hash || entry.status !== 'sameSize' || entry.localBytes > this.config.maxBytes) return true;
+        if (!hash || entry.status !== 'sameSize') return true;
+        if (entry.localBytes > this.config.maxBytes) {
+          entry.status = 'overLimit';
+          return true;
+        }
         if (hashed >= COMPARE_HASH_LIMIT) {
           hashLimited = true;
           return false;
@@ -391,7 +400,14 @@ export class FtpWorkspace {
             } else {
               if (!await settle(entry, child)) return stop(shown);
               fresh = true;
-              if (entry.status === 'sameSize' || entry.status === 'same') continue;
+              if (entry.status === 'same') continue;
+              // Without hash a same-size file is taken as unchanged and only
+              // counted. With hash none is left sameSize: one too large to
+              // read is reported as overLimit.
+              if (entry.status === 'sameSize') {
+                sameSizeSkipped++;
+                continue;
+              }
               if (entries.length >= LIST_LIMIT) return stop(shown);
               entries.push({ ...entry, name: shown });
             }
@@ -406,7 +422,14 @@ export class FtpWorkspace {
         if (local) await this.#localSizes(local, page);
         for (const name of page) {
           const entry = this.#status(name, local?.get(name), remote?.get(name));
-          await settle(entry, relative ? `${relative}/${name}` : name);
+          // The page ends in front of the first file the budget left unread,
+          // so its cursor leads the next call to that file. A page ending
+          // there would otherwise show it as sameSize with no way forward.
+          if (!await settle(entry, relative ? `${relative}/${name}` : name)) {
+            truncated = true;
+            nextCursor = entries.at(-1).name;
+            break;
+          }
           entries.push(entry);
         }
       }
@@ -417,6 +440,8 @@ export class FtpWorkspace {
         entries,
         truncated,
         nextCursor,
+        // An empty result then says how much of it rests on sizes alone.
+        ...(recursive && !hash ? { sameSizeSkipped } : {}),
         ...(hash ? { hashLimited } : {})
       };
     });
@@ -513,13 +538,13 @@ export class FtpWorkspace {
         // costs the caller a second call and nothing else: the local file is
         // replaced only by a transfer that was read and compared in full.
         if (Number.isSafeInteger(entry.size) && entry.size !== local.bytes) {
-          throw new UserError(`Local file differs. Its SHA-256 is ${local.sha256}; supply expectedLocalSha256 to replace it.`);
+          throw new UserError(`Local file differs. Its SHA-256 is ${local.sha256}; replacing it discards the local changes. Tell the user, and pass this hash as expectedLocalSha256 only once they agree.`);
         }
         const remote = await this.#readRemote(client, relative, entry);
         const latest = await this.localFile(relative);
         if (latest.sha256 === remote.sha256) return { path: relative, status: 'unchanged', ...remote };
         if (latest.sha256 === null) throw new UserError('Local file changed during download; retry after reviewing it.');
-        throw new UserError(`Local file differs. Its SHA-256 is ${latest.sha256}; supply expectedLocalSha256 to replace it.`);
+        throw new UserError(`Local file differs. Its SHA-256 is ${latest.sha256}; replacing it discards the local changes. Tell the user, and pass this hash as expectedLocalSha256 only once they agree.`);
       }
       await fs.mkdir(path.dirname(local.file), { recursive: true });
       await localPath(this.config.localRoot, relative, this.config.extra);
@@ -658,8 +683,6 @@ export class FtpWorkspace {
     });
   }
 
-  // Deletion is off unless REMOTE_ALLOW_DELETE is set. The preview hashes the
-  // remote file, and the token deletes only that version of it.
   // The text of one remote file, read without writing anything locally:
   // the remote version to look at when the local file differs. Only UTF-8
   // text within READ_LIMIT_BYTES; the text is exact, byte order mark and
@@ -683,6 +706,8 @@ export class FtpWorkspace {
     });
   }
 
+  // Deletion is off unless REMOTE_ALLOW_DELETE is set. The preview hashes the
+  // remote file, and the token deletes only that version of it.
   async previewDelete(relative) {
     if (!this.config.allowDelete) throw new UserError('Remote deletion is disabled; set REMOTE_ALLOW_DELETE=true to enable it.');
     relative = safePath(relative, this.config.extra);
