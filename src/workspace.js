@@ -842,7 +842,7 @@ export class FtpWorkspace {
       const { handle } = await this.#openLocal(relative);
       if (!handle) throw new UserError('Local file changed during upload.');
       const source = Readable.from(this.#localChunks(handle), { objectMode: false });
-      try { await client.uploadFrom(source, staged); }
+      try { await client.uploadFrom(source, staged, current ? relative : null); }
       finally {
         source.destroy();
         await handle.close();

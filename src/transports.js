@@ -362,7 +362,7 @@ export class SftpTransport {
   // private. A server without the requests for an open file is asked by
   // path. Null if the server does not report the mode or refuses the change,
   // as one without Unix permissions does: the file then keeps the server's
-  // mode, and replacing a private file ends with a warning about it.
+  // mode, and #refuseExposure decides whether it may replace another file.
   async #makePrivate(handle, target) {
     try {
       const { mode } = await this.#request('fstat', handle).catch(() => this.#request('stat', target));
@@ -371,9 +371,24 @@ export class SftpTransport {
       return mode & 0o777;
     } catch { return null; }
   }
+  // Stop before any content is sent if other accounts could read or write
+  // the staged file but not the file it replaces. The mode is read back,
+  // since a server may accept the change and ignore it. A staged file whose
+  // mode is unknown counts as open to all. If the server reports no mode for
+  // the replaced file, there are no permissions to protect.
+  async #refuseExposure(handle, target, replaces) {
+    const open = ({ mode }) => Number.isInteger(mode) ? mode & 0o066 : null;
+    const staged = open(await this.#request('fstat', handle).catch(() => this.#request('stat', target)).catch(() => ({}))) ?? 0o066;
+    if (!staged) return;
+    const { mode } = await this.#request('stat', this.remote(replaces));
+    if (!Number.isInteger(mode) || !(staged & ~mode)) return;
+    const octal = (mode & 0o777).toString(8).padStart(3, '0');
+    throw new UserError(`Upload stopped before sending any content: other accounts on the server could access the new version of ${replaces}, because the server does not let its permissions be limited to the current ones (${octal}). The remote file was not changed.`);
+  }
   // The mode for a new file uploaded as `relative`, or null to leave it.
   newFileMode(relative) { return this.#created?.relative === relative ? this.#created.mode : null; }
-  async uploadFrom(source, relative) {
+  // `replaces` is the existing file the upload is to take the place of.
+  async uploadFrom(source, relative, replaces = null) {
     let counted;
     const target = this.remote(relative);
     try {
@@ -383,6 +398,14 @@ export class SftpTransport {
         // The name is new, and an exclusive open refuses one that exists.
         const handle = await this.#request('open', target, 'wx', SFTP_CREATE_MODE);
         this.#created = { relative, mode: await this.#makePrivate(handle, target) };
+        if (replaces !== null) {
+          try { await this.#refuseExposure(handle, target, replaces); }
+          catch (error) {
+            // put() would have closed the file. The caller removes it.
+            await this.#request('close', handle).catch(() => {});
+            throw error;
+          }
+        }
         counted = Readable.from((async function* () {
           for await (const chunk of source) {
             progress();
