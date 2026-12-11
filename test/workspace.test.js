@@ -1338,6 +1338,26 @@ test('an FTP replacement that would expose a private file is stopped', async t =
     assert.deepEqual(names, ['site/config.php']);
     assert.ok(!sent.some(command => command.startsWith('RNFR')));
   }
+  // Staged permissions that cannot be read, from the start or only after the
+  // change, are not taken for private ones.
+  for (const readable of [0, 1]) {
+    const { error, file, names, sent } = await ftpReplacement(t, true, true, ftp => {
+      const { send, list } = ftp;
+      let asked = 0;
+      ftp.send = async function (command) {
+        const reply = await send.call(this, command);
+        if (!/^MLST .*\.mcp-upload-/u.test(command) || asked++ < readable) return reply;
+        return { ...reply, message: reply.message.replace(/UNIX\.mode=\d+;/u, '') };
+      };
+      ftp.list = async dir => (await list.call(ftp, dir)).map(item => item.name.startsWith('.mcp-upload-') ? { ...item, permissions: undefined } : item);
+    });
+    assert.ok(error instanceof UserError, `readable ${readable} times`);
+    assert.match(error.message, /before replacing site\/config\.php/);
+    assert.deepEqual(file, { data: Buffer.from('old secret'), mode: 0o600 });
+    assert.deepEqual(names, ['site/config.php']);
+    assert.ok(sent.includes('SITE CHMOD 600 site/stage'));
+    assert.ok(!sent.some(command => command.startsWith('RNFR')));
+  }
   // A file that is as open as the server's default is replaced as before.
   const open = await ftpReplacement(t, true, true, (ftp, files) => {
     files.get('site/config.php').mode = 0o644;

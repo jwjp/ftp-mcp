@@ -878,8 +878,10 @@ export class FtpWorkspace {
   async #limitStaged(client, relative, target, staged, entry) {
     const mode = target && client.modeFromListing ? client.modeFromListing(target) : null;
     // Whether other accounts may read or write what they could not before.
-    const exposed = item => mode !== null && Boolean((client.modeFromListing(item) ?? 0) & ~mode & 0o066);
-    if (!exposed(entry)) return entry;
+    // Permissions the server does not show count as open to all. It showed
+    // those of the target, so it is not one that has none.
+    const exposed = item => Boolean((client.modeFromListing(item) ?? 0o066) & ~mode & 0o066);
+    if (mode === null || !entry || !exposed(entry)) return entry;
     let refusal;
     try { await client.chmod(staged, mode | 0o600); }
     catch (error) {
@@ -888,7 +890,7 @@ export class FtpWorkspace {
       refusal = error;
     }
     const limited = await this.#remoteEntry(client, staged);
-    if (exposed(limited)) {
+    if (limited && exposed(limited)) {
       throw new UserError(`Upload stopped before replacing ${relative}: other accounts on the server could access the new version, because the server does not let its permissions be limited to the current ones (${mode.toString(8).padStart(3, '0')}). The remote file was not changed.`, { cause: refusal });
     }
     return limited;
