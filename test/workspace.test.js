@@ -510,11 +510,12 @@ test('excludes credential stores and agent configuration', () => {
     '.opencode/plugins/run.js', 'opencode.json', 'sub/opencode.jsonc', '.roo/mcp.json', '.windsurf/hooks.json', '.zed/tasks.json',
     '.github/hooks/session.json', 'app/.GitHub/Hooks/x.json',
     '.aider.conf.yml', '.clinerules/hooks/PreToolUse', '.junie/mcp/mcp.json', '.qwen/settings.json', '.trae/mcp.json',
-    '.yarnrc', '.yarnrc.yml', 'app/.YARNRC.yml', '.envrc', 'sub/.envrc'
+    '.yarnrc', '.yarnrc.yml', 'app/.YARNRC.yml', '.envrc', 'sub/.envrc',
+    '.pnpmfile.cjs', 'app/.pnpmfile.mjs', '.aws/credentials', 'id_rsa', 'keys/id_dsa', 'id_ecdsa', 'id_ecdsa_sk', 'keys/ID_ED25519', 'id_ed25519_sk'
   ]) {
     assert.throws(() => safePath(bad), /excluded/);
   }
-  for (const good of ['docs/claude.md', 'src/vscode.js', 'cursor.php', 'npmrc.example', '.github/workflows/test.yml', 'hooks/.github', 'src/hooks/useZed.js', 'idea.txt', 'yarnrc.example', '.envrc.sample', 'envrc']) {
+  for (const good of ['docs/claude.md', 'src/vscode.js', 'cursor.php', 'npmrc.example', '.github/workflows/test.yml', 'hooks/.github', 'src/hooks/useZed.js', 'idea.txt', 'yarnrc.example', '.envrc.sample', 'envrc', 'pnpmfile.js', 'pnpm-lock.yaml', 'aws/client.php', 'id_rsa.pub', 'src/id_rsa.php', 'certs/ca.pem']) {
     assert.equal(safePath(good), good);
   }
 });
