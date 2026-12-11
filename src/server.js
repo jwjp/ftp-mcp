@@ -123,8 +123,10 @@ function tool(name, workspace, fn, format = result) {
     catch (error) {
       // stderr is the MCP client's log, not the conversation. A message for
       // the user may wrap an unexpected error, whose text belongs there too.
-      const unexpected = error instanceof UserError ? error.cause : error;
-      if (unexpected !== undefined && !(unexpected instanceof UserError)) {
+      // A batch wraps the message for one of its files once more.
+      let unexpected = error;
+      while (unexpected instanceof UserError) unexpected = unexpected.cause;
+      if (unexpected !== undefined) {
         const { password, sftpPassphrase } = workspace.config ?? {};
         console.error(`[ftp-workspace-mcp] ${name}: ${redact(unexpected?.message ?? unexpected, [password, sftpPassphrase])}`);
       }

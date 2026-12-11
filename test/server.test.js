@@ -99,3 +99,58 @@ test('a batch that stopped is an error result that also carries its fields', asy
     await client.close();
   }
 });
+
+test('a batch logs the error behind the file that stopped it, as a single upload does', async t => {
+  const { Client, InMemoryTransport } = await import('@modelcontextprotocol/client');
+  const { FileType } = await import('basic-ftp');
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { UserError } = await import('../src/paths.js');
+  const { createServer } = await import('../src/server.js');
+  const { FtpWorkspace } = await import('../src/workspace.js');
+  const localRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-log-'));
+  t.after(() => fs.rm(localRoot, { recursive: true, force: true }));
+  await fs.writeFile(path.join(localRoot, 'a.php'), 'new');
+  let failure;
+  let cleanupFails;
+  const workspace = new FtpWorkspace({ localRoot, remoteRoot: '/', extra: [], maxBytes: 1024, idleTimeoutMs: 0, password: 'p4ss' }, () => {
+    let staged;
+    return {
+      async access() {}, async cd() {}, async close() {},
+      async list() { return staged ? [{ name: staged, type: FileType.File, size: 0 }] : []; },
+      async uploadFrom(_source, name) { staged = name; throw failure; },
+      async remove() { if (cleanupFails) throw new Error('cleanup failed'); staged = null; }
+    };
+  });
+  const logged = t.mock.method(console, 'error', () => {});
+  const [near, far] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'ftp-workspace-test', version: '1.0.0' });
+  await Promise.all([createServer(workspace).connect(far), client.connect(near)]);
+  try {
+    const raw = new Error('server said p4ss');
+    for (const [error, stuck, lines] of [
+      [raw, false, 1],
+      [new UserError('Rename unconfirmed.', { cause: raw }), false, 1],
+      // The staged file could not be removed either, as after a lost connection.
+      [raw, true, 1],
+      // A refusal with nothing behind it is told to the user and not logged.
+      [new UserError('Refused.'), false, 0]
+    ]) {
+      failure = error;
+      cleanupFails = stuck;
+      for (const batch of [false, true]) {
+        const preview = batch ? await workspace.previewUploadBatch(['a.php']) : await workspace.previewUpload('a.php');
+        const name = batch ? 'remote_upload_batch' : 'remote_upload';
+        const { uploadToken } = preview;
+        logged.mock.resetCalls();
+        const answer = await client.callTool({ name, arguments: batch ? { uploadToken } : { path: 'a.php', uploadToken } });
+        assert.equal(answer.isError, true);
+        assert.doesNotMatch(JSON.stringify(answer), /server said/);
+        assert.deepEqual(logged.mock.calls.map(call => call.arguments), Array(lines).fill([`[ftp-workspace-mcp] ${name}: server said [redacted]`]));
+      }
+    }
+  } finally {
+    await client.close();
+  }
+});

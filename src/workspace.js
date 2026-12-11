@@ -863,7 +863,7 @@ export class FtpWorkspace {
         if (await this.entry(client, staged)) await client.remove(staged);
       } catch {
         const reason = error instanceof UserError ? error.message : 'Upload failed.';
-        throw new UserError(`${reason} Temporary remote file may remain at ${staged}.`);
+        throw new UserError(`${reason} Temporary remote file may remain at ${staged}.`, { cause: error });
       }
       throw error;
     }
