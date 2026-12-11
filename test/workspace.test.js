@@ -1234,7 +1234,8 @@ test('compare reports same-size files it could not hash, and counts those a recu
 
 // unix: whether the server's listing carries permission bits.
 // mlst: whether the server answers MLST, with the Unix mode among its facts.
-async function ftpReplacement(t, unix, mlst = false) {
+// change: adjusts the stand-in server before the upload.
+async function ftpReplacement(t, unix, mlst = false, change = () => {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   await fs.mkdir(path.join(root, 'site'));
@@ -1284,9 +1285,13 @@ async function ftpReplacement(t, unix, mlst = false) {
   const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024, idleTimeoutMs: 0 }, () => new FtpTransport({}, ftp));
   const preview = await workspace.previewUpload('site/config.php');
   commands.length = 0;
-  const result = await workspace.upload('site/config.php', preview.uploadToken);
-  assert.equal(result.warning, undefined);
+  change(ftp, files);
+  let error;
+  const result = await workspace.upload('site/config.php', preview.uploadToken).catch(reason => { error = reason; });
+  if (!error) assert.equal(result.warning, undefined);
   return {
+    error,
+    names: [...files.keys()],
     file: files.get('site/config.php'),
     lists: commands.filter(command => command.startsWith('LIST')).length,
     sent: commands.filter(command => !command.startsWith('LIST')).map(command => command.replace(/\.mcp-upload-[^ ]+$/u, 'stage'))
@@ -1294,12 +1299,53 @@ async function ftpReplacement(t, unix, mlst = false) {
 }
 
 test('an FTP replacement takes permission bits from listings it already read', async t => {
-  const { file, lists, sent } = await ftpReplacement(t, true);
+  const { error, file, lists, sent } = await ftpReplacement(t, true);
+  assert.equal(error, undefined);
   assert.deepEqual(file, { data: Buffer.from('new secret'), mode: 0o600 });
-  // No LIST beyond the upload's own checks; the mode came from those listings.
+  // One LIST beyond the upload's own checks, to see that the staged file was
+  // made private. The modes came from those listings.
   // The server does not know MLST, which is asked once per connection.
-  assert.equal(lists, 5);
+  assert.equal(lists, 6);
   assert.deepEqual(sent, ['MLST site', 'SITE CHMOD 600 site/stage', 'RNFR site/stage', 'RNTO site/config.php']);
+});
+
+test('an FTP replacement limits the staged file before reading it back', async t => {
+  let staged;
+  const { error } = await ftpReplacement(t, true, true, (ftp, files) => {
+    const read = ftp.downloadTo;
+    ftp.downloadTo = (target, name) => {
+      if (name.includes('.mcp-upload-')) staged = files.get(name).mode;
+      return read(target, name);
+    };
+  });
+  assert.equal(error, undefined);
+  assert.equal(staged, 0o600);
+});
+
+test('an FTP replacement that would expose a private file is stopped', async t => {
+  const refusal = Object.assign(new Error('550 Permission denied.'), { code: 550 });
+  for (const answer of [() => { throw refusal; }, () => {}]) {
+    const { error, file, names, sent } = await ftpReplacement(t, true, true, ftp => {
+      const send = ftp.send;
+      ftp.send = async function (command) {
+        if (command.startsWith('SITE CHMOD')) return answer();
+        return send.call(this, command);
+      };
+    });
+    assert.ok(error instanceof UserError);
+    assert.match(error.message, /before replacing site\/config\.php.*\(600\).*not changed/);
+    assert.deepEqual(file, { data: Buffer.from('old secret'), mode: 0o600 });
+    assert.deepEqual(names, ['site/config.php']);
+    assert.ok(!sent.some(command => command.startsWith('RNFR')));
+  }
+  // A file that is as open as the server's default is replaced as before.
+  const open = await ftpReplacement(t, true, true, (ftp, files) => {
+    files.get('site/config.php').mode = 0o644;
+    ftp.chmod = () => assert.fail('nothing to change');
+  });
+  assert.equal(open.error, undefined);
+  assert.deepEqual(open.file, { data: Buffer.from('new secret'), mode: 0o644 });
+  assert.ok(!open.sent.some(command => command.startsWith('SITE CHMOD')));
 });
 
 test('an FTP replacement asks nothing more of a server that lists no permissions', async t => {
@@ -1318,8 +1364,8 @@ test('an FTP replacement asks about each path with MLST and keeps the permission
   assert.equal(lists, 0);
   assert.deepEqual(sent, [
     'MLST site', 'MLST site/config.php',
-    'MLST site/stage', 'MLST site/config.php',
-    'SITE CHMOD 600 site/stage', 'RNFR site/stage', 'RNTO site/config.php',
+    'MLST site/stage', 'SITE CHMOD 600 site/stage', 'MLST site/stage', 'MLST site/config.php',
+    'RNFR site/stage', 'RNTO site/config.php',
     'MLST site/config.php'
   ]);
 });
