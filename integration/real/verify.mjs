@@ -111,7 +111,9 @@ async function verifyInterruptedUpload({ workspace, remote, local, config, own, 
   const remains = await leftovers();
   assert.equal(remains.length, 1, 'an interrupted upload should leave one staged file');
   assert.deepEqual((await workspace.list('')).leftovers ?? [], remains);
-  for (const file of remains) await fs.rm(`${remote}/${file}`);
+  const cleanup = await workspace.previewRecovery('remove', remains[0]);
+  assert.equal((await workspace.recover('remove', remains[0], undefined, cleanup.recoveryToken)).status, 'removed');
+  assert.deepEqual(await leftovers(), []);
 
   assert.equal((await put(name)).status, 'uploaded');
   assert.deepEqual(await fs.readFile(`${remote}/${name}`), replacement);
@@ -219,7 +221,68 @@ async function verifyUncertainRename({ workspace, remote, local, config, own, le
   assert.equal((await workspace.previewUpload(name)).changed, false);
   const remains = await leftovers();
   assert.deepEqual((await workspace.list('')).leftovers ?? [], remains);
+  for (const file of remains.filter(file => file.startsWith('.mcp-backup-'))) {
+    await assert.rejects(workspace.previewRecovery('restore', file, name), /already exists/);
+    assert.equal(await read(`${remote}/${file}`), 'old version');
+  }
   for (const file of remains) await fs.rm(`${remote}/${file}`);
+  await fs.rm(`${remote}/${name}`);
+  await fs.rm(`${local}/${name}`);
+}
+
+async function verifyRecovery({ workspace, remote, own, leftovers }) {
+  const backup = '.mcp-backup-11111111-2222-3333-4444-555555555555.tmp';
+  const stage = '.mcp-upload-11111111-2222-3333-4444-555555555555.tmp';
+  await fs.writeFile(`${remote}/${backup}`, 'previous version');
+  await fs.writeFile(`${remote}/${stage}`, 'partial version');
+  own();
+  assert.deepEqual((await workspace.list('')).leftovers, [backup, stage]);
+  const restore = await workspace.previewRecovery('restore', backup, 'recovered.txt');
+  assert.equal((await workspace.recover('restore', backup, 'recovered.txt', restore.recoveryToken)).status, 'restored');
+  assert.equal(await read(`${remote}/recovered.txt`), 'previous version');
+  const cleanup = await workspace.previewRecovery('remove', stage);
+  assert.equal((await workspace.recover('remove', stage, undefined, cleanup.recoveryToken)).status, 'removed');
+  assert.deepEqual(await leftovers(), []);
+}
+
+// ProFTPD with overwriting disabled moves the target to a backup. Lose the
+// reply to that completed move, then restore the actual backup with the MCP
+// recovery operation rather than touching it directly on disk.
+async function verifyLostBackupMove({ workspace, remote, local, config, own, leftovers }) {
+  const name = 'lost-backup-move.txt';
+  await fs.writeFile(`${remote}/${name}`, 'old version');
+  await fs.writeFile(`${local}/${name}`, 'new version');
+  own();
+  const faulted = new FtpWorkspace(config, () => {
+    const client = createTransport(config);
+    const rename = client.client.rename.bind(client.client);
+    client.client.rename = async (from, to) => {
+      const answer = await rename(from, to);
+      if (path.posix.basename(to).startsWith('.mcp-backup-')) {
+        client.client.close();
+        throw new Error('backup move reply lost');
+      }
+      return answer;
+    };
+    return client;
+  });
+  try {
+    const preview = await faulted.previewUpload(name);
+    await assert.rejects(faulted.upload(name, preview.uploadToken), /Could not confirm the FTP backup move/);
+  } finally {
+    await faulted.close();
+  }
+  await assert.rejects(fs.stat(`${remote}/${name}`), { code: 'ENOENT' });
+  const remains = await leftovers();
+  const backup = remains.find(file => file.startsWith('.mcp-backup-'));
+  const stage = remains.find(file => file.startsWith('.mcp-upload-'));
+  assert.ok(backup && stage, 'both the old backup and new staged file should remain');
+  const restore = await workspace.previewRecovery('restore', backup, name);
+  assert.equal((await workspace.recover('restore', backup, name, restore.recoveryToken)).status, 'restored');
+  assert.equal(await read(`${remote}/${name}`), 'old version');
+  const cleanup = await workspace.previewRecovery('remove', stage);
+  assert.equal((await workspace.recover('remove', stage, undefined, cleanup.recoveryToken)).status, 'removed');
+  assert.deepEqual(await leftovers(), []);
   await fs.rm(`${remote}/${name}`);
   await fs.rm(`${local}/${name}`);
 }
@@ -349,6 +412,10 @@ async function verify() {
   await verifyInterruptedUpload({ workspace, remote, local, config, own, put, leftovers });
   await verifyInterruptedDownload({ workspace, remote, local, config, own });
   await verifyUncertainRename({ workspace, remote, local, config, own, leftovers });
+  if (scenario === 'refuse' && protocol !== 'sftp') {
+    await verifyLostBackupMove({ workspace, remote, local, config, own, leftovers });
+  }
+  await verifyRecovery({ workspace, remote, own, leftovers });
   assert.deepEqual(await leftovers(), []);
   await workspace.close();
 }
@@ -376,14 +443,15 @@ async function verifyFixedModes() {
     assert.equal(await read(`${remote}/${name}`), `new ${name}`);
     assert.equal(await modeOf(`${remote}/${name}`), 0o644);
   }
+  await verifyRecovery({ workspace, remote, own, leftovers });
   assert.deepEqual(await leftovers(), []);
   await workspace.close();
 }
 
 if (scenario === 'fixed') {
   await verifyFixedModes();
-  console.log(`${protocol} (${scenario}): verified that a private file is not replaced through a readable one`);
+  console.log(`${protocol} (${scenario}): verified private replacement refusal and explicit recovery`);
 } else {
   await verify();
-  console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, interrupted transfers, uncertain renames, unusual names, symlinks, and deletion`);
+  console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, interrupted transfers, uncertain renames, unusual names, symlinks, deletion, and recovery`);
 }
