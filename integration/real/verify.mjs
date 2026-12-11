@@ -2,10 +2,11 @@
 // The remote root is a local directory here, so the checks read permission
 // bits and leftover files from disk instead of trusting the server's listing.
 //
-// Usage: node verify.mjs <ftp|sftp> <port> <overwrite|refuse> [new file mode]
+// Usage: node verify.mjs <ftp|sftp> <port> <overwrite|refuse|fixed> [new file mode]
 //   overwrite: the server renames over an existing file.
 //   refuse:    the server rejects that rename (FTP only), so a replacement
 //              moves the original aside first.
+//   fixed:     the server refuses every permission change (SFTP only).
 //   new file mode: what the server's umask gives a new file, in octal
 //              (default 644).
 import assert from 'node:assert/strict';
@@ -331,5 +332,37 @@ async function verify() {
   await workspace.close();
 }
 
-await verify();
-console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, interrupted transfers, uncertain renames, unusual names, symlinks, and deletion`);
+// A server that refuses permission changes leaves a staged file readable by
+// others, so it must not receive the new content of a private file.
+async function verifyFixedModes() {
+  const { workspace, remote, local, own, put, leftovers } = await open();
+  await fs.writeFile(`${remote}/private.txt`, 'old secret');
+  await fs.chmod(`${remote}/private.txt`, 0o600);
+  await fs.writeFile(`${remote}/public.txt`, 'old');
+  await fs.chmod(`${remote}/public.txt`, 0o644);
+  own();
+  for (const name of ['private.txt', 'public.txt', 'fresh.txt']) await fs.writeFile(`${local}/${name}`, `new ${name}`);
+
+  await assert.rejects(put('private.txt'), /before sending any content.*private\.txt.*\(600\)/);
+  assert.equal(await read(`${remote}/private.txt`), 'old secret');
+  assert.equal(await modeOf(`${remote}/private.txt`), 0o600);
+  assert.deepEqual(await leftovers(), []);
+
+  for (const name of ['public.txt', 'fresh.txt']) {
+    const result = await put(name);
+    assert.equal(result.status, 'uploaded');
+    assert.equal(result.warning, undefined);
+    assert.equal(await read(`${remote}/${name}`), `new ${name}`);
+    assert.equal(await modeOf(`${remote}/${name}`), 0o644);
+  }
+  assert.deepEqual(await leftovers(), []);
+  await workspace.close();
+}
+
+if (scenario === 'fixed') {
+  await verifyFixedModes();
+  console.log(`${protocol} (${scenario}): verified that a private file is not replaced through a readable one`);
+} else {
+  await verify();
+  console.log(`${protocol} (${scenario}, new files ${newFileMode}): verified permissions, replacements, interrupted transfers, uncertain renames, unusual names, symlinks, and deletion`);
+}

@@ -115,3 +115,12 @@ for modes in 022:644 002:664 077:600; do
   kill "$server"
   wait "$server" || true
 done
+
+# A server that refuses to change permissions, also right after creation.
+sed -i "s|^Subsystem.*|Subsystem sftp internal-sftp -u 022 -P setstat,fsetstat|" /etc/ssh/sshd_config
+/usr/sbin/sshd -D -p 2222 -o PasswordAuthentication=yes -o HostKey=/etc/ssh/ssh_host_ed25519_key &
+server=$!
+wait_for 2222
+verify sftp 2222 fixed
+kill "$server"
+wait "$server" || true

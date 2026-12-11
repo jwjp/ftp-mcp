@@ -177,6 +177,7 @@ function rawFiles(modes = new Map(), umask = 0o022) {
   const paths = new Map();
   return {
     opened: [],
+    closed: [],
     path: handle => paths.get(handle),
     open(remote, flags, mode, callback) {
       const handle = Buffer.from(remote);
@@ -185,6 +186,7 @@ function rawFiles(modes = new Map(), umask = 0o022) {
       modes.set(remote, mode & ~umask);
       callback(null, handle);
     },
+    close(handle, callback) { this.closed.push(paths.get(handle)); callback(); },
     fstat(handle, callback) { callback(null, { mode: 0o100000 | modes.get(paths.get(handle)) }); },
     fchmod(handle, mode, callback) { modes.set(paths.get(handle), mode); callback(); },
     stat(remote, callback) { callback(null, { mode: 0o100000 | modes.get(remote) }); },
@@ -304,6 +306,42 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   const open = await workspace.previewUpload('src/d.php');
   assert.equal((await workspace.upload('src/d.php', open.uploadToken)).warning, undefined);
   assert.equal(modes.get('/project/src/d.php'), 0o664);
+  // Replacing a file that is as open already exposes nothing new.
+  await fs.writeFile(path.join(local, 'src', 'd.php'), 'as open as before');
+  const same = await workspace.previewUpload('src/d.php');
+  assert.equal((await workspace.upload('src/d.php', same.uploadToken)).warning, undefined);
+  assert.equal(files.get('/project/src/d.php').toString(), 'as open as before');
+  // A private file is not replaced through a staged file others can read,
+  // whether the server refuses the change, ignores it, or hides the result.
+  // Nothing is sent, the file is closed, and no staged file stays behind.
+  const { fstat, stat } = raw;
+  const put = fake.put;
+  fake.put = async () => assert.fail('content was sent');
+  const hidden = (remote, callback) => /mcp-upload/u.test(remote) ? callback(new Error('unsupported')) : stat(remote, callback);
+  await fs.writeFile(path.join(local, 'src', 'a.php'), 'private content');
+  for (const [mode, replies] of [
+    [0o600, {}],
+    [0o640, {}],
+    [0o600, { fchmod: (_file, _mode, callback) => callback() }],
+    [0o600, { fstat: (_handle, callback) => callback(new Error('unsupported')), stat: hidden }]
+  ]) {
+    Object.assign(raw, { fstat, stat }, replies);
+    modes.set('/project/src/a.php', mode);
+    const closed = raw.closed.length;
+    const exposed = await workspace.previewUpload('src/a.php');
+    await assert.rejects(workspace.upload('src/a.php', exposed.uploadToken), error => error instanceof UserError
+      && error.message.includes(`(${mode.toString(8)})`) && /before sending any content.*src\/a\.php/u.test(error.message));
+    assert.equal(raw.closed.length, closed + 1);
+    assert.equal(files.get('/project/src/a.php').toString(), 'new');
+    assert.deepEqual([...files.keys()].filter(name => name.includes('.mcp-')), []);
+  }
+  // A server that reports no permissions at all has none to protect.
+  fake.put = put;
+  raw.fstat = raw.stat = (_file, callback) => callback(null, {});
+  fake.stat = async () => ({});
+  const unreported = await workspace.previewUpload('src/a.php');
+  assert.equal((await workspace.upload('src/a.php', unreported.uploadToken)).status, 'uploaded');
+  assert.equal(files.get('/project/src/a.php').toString(), 'private content');
 });
 
 test('SFTP transport reads a private key file without exposing it in results', async t => {
