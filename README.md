@@ -1,6 +1,6 @@
 # FTP Workspace MCP
 
-A local stdio MCP server for AI coding work on projects reachable through **FTP or SFTP**. Explicit and implicit FTPS are also supported. It works with any project language or framework and exposes eight file-level tools: `remote_list`, `remote_compare`, `remote_read`, `remote_download`, `remote_preview_upload`, `remote_upload`, and the pair `remote_preview_upload_batch` and `remote_upload_batch` for several files at once. Two more, `remote_preview_delete` and `remote_delete`, appear only when `REMOTE_ALLOW_DELETE=true`.
+A local stdio MCP server for AI coding work on projects reachable through **FTP or SFTP**. Explicit and implicit FTPS are also supported. It works with any project language or framework and exposes file-level tools for listing, comparing, reading, downloading, guarded uploads, and explicit recovery of interrupted uploads. The single-file delete tools appear only when `REMOTE_ALLOW_DELETE=true`.
 
 The server has no recursive sync, directory deletion, or shell execution tool. Deleting single files is off by default. In version 0.2, the tool names changed from `ftp_*` to `remote_*` to reflect SFTP support.
 
@@ -50,7 +50,7 @@ Set the following variables in the environment that launches the MCP server. Kee
 | `REMOTE_EXCLUDE` | Optional comma-separated additional names or relative paths, such as `uploads,logs,cache` |
 | `REMOTE_MAX_FILE_BYTES` | Optional per-file limit; default 10 MiB, maximum 100 MiB |
 | `REMOTE_IDLE_TIMEOUT_MS` | Optional; how long an unused remote connection stays open for reuse, in milliseconds (default 30000; `0` connects for every tool call) |
-| `REMOTE_ALLOW_DELETE` | Optional; `true` adds the single-file delete tools (default `false`) |
+| `REMOTE_ALLOW_DELETE` | Optional; `true` adds the single-file delete tools and allows explicit removal of an upload temporary file (default `false`) |
 
 SFTP is SSH File Transfer Protocol, not FTP over TLS. For SFTP, the server's host key must be one you already trust. If you have connected to the server with `ssh` before, its key is in your `~/.ssh/known_hosts` and nothing needs to be set. Otherwise get the SSH host key fingerprint from your hosting provider or another trusted channel and set `SFTP_HOST_KEY_SHA256`, which then is the only key trusted. With neither, the connection is refused and the error shows the fingerprint the server presented, to compare with the trusted one. The server rejects a mismatched host key. Host certificates (`@cert-authority`) and the system-wide `ssh_known_hosts` are not read. FTP sends credentials in plaintext; use SFTP or FTPS if available. The server prints a warning to stderr when it starts with plain FTP. FTPS certificate verification remains enabled.
 
@@ -161,6 +161,15 @@ With `REMOTE_ALLOW_DELETE=true`, the server also offers:
 
 Only regular files within `REMOTE_MAX_FILE_BYTES` can be deleted. Directories, symlinks, and excluded paths cannot. Tokens are single-use, and the local copy is never touched. The server's instructions tell the agent to delete only when the user asked for it, but an agent can still call the tools on its own. Turn deletion on only for projects where a lost remote file can be restored, and leave it off otherwise. Another writer can change the file between the final check and the deletion.
 
+### Recovering an interrupted upload
+
+`remote_list` reports `.mcp-backup-*.tmp` and `.mcp-upload-*.tmp` files as `leftovers`. Confirm that no other process is uploading before handling either kind. Recovery always names one file explicitly; there is no scan or automatic deletion.
+
+- To restore a backup when its original target is **missing**, call `remote_preview_recovery({"action":"restore","leftoverPath":"src/.mcp-backup-<uuid>.tmp","targetPath":"src/site.php"})`. The backup name does not contain the target name: use the failed upload's error message or your own deployment record to identify it. The preview hashes the backup, confirms that the target is absent and in the same directory, and returns a `recoveryToken`. Show both paths to the user. `remote_recover` with the same action, paths, and token rechecks them, renames the backup, and verifies its contents at the target.
+- To remove a partial `.mcp-upload-*.tmp` after confirming that no process is uploading it, set `REMOTE_ALLOW_DELETE=true`, call `remote_preview_recovery({"action":"remove","leftoverPath":"src/.mcp-upload-<uuid>.tmp"})`, then call `remote_recover` with the same action, path, and token. It rechecks the hash before removing that one file. Backups cannot be removed with this action because they may be the only copy of the previous version.
+
+A preview token is valid once for ten minutes. A target that already exists is never overwritten by recovery; inspect it and the backup with another FTP client before deciding which version to keep. A different writer can still create the target or change the leftover between the final check and the rename or removal. If the result cannot be confirmed after a connection loss, inspect both paths before retrying. Recovery reads only regular files within `REMOTE_MAX_FILE_BYTES`.
+
 ## How an upload works
 
 Upload tokens are single-use and held only in the MCP process. Restarting it requires a fresh preview.
@@ -221,7 +230,7 @@ Check the file with `sudo sshd -t` and have the SSH service load it. Files uploa
 - An SFTP connection or request that exceeds `SFTP_TIMEOUT_MS`, or a transfer that moves no data for that long, closes its connection. A large file that keeps transferring is not cut off. If a rename times out, inspect the remote target before retrying because the server may have completed the rename.
 - A server may reject names this server accepts. ProFTPD as packaged by Debian, for example, refuses any command whose path has `*` in a directory name (`DenyFilter \*.*/`), so such an upload fails with `ECONNRESET` and changes nothing.
 - Remote symlink detection depends on the server listing and cannot prevent a server-side path change between validation and transfer.
-- The MCP tools exclude their reserved temporary and backup names. `remote_list` still names the ones it finds in a directory as `leftovers`: a `.mcp-upload-*.tmp` file is a partial copy, and a `.mcp-backup-*.tmp` file is the previous version of a file whose replacement did not finish. Unless an upload is running, they are left from an interrupted one; rename a backup back or remove the files with another client. Configure access to these files separately if the remote directory is served over HTTP.
+- Ordinary file tools exclude their reserved temporary and backup names. `remote_list` names them as `leftovers`, and the recovery tools can restore a backup into a missing target or remove one upload temporary file after explicit preview. A backup whose target still exists needs manual inspection. Configure access to these files separately if the remote directory is served over HTTP.
 - On Unix-like systems, new downloads are created with owner-only permissions, and replacing an existing file preserves its read, write, and execute permission bits.
 - Unexpected transport errors return only an error code to the MCP client, such as `550` or `ECONNREFUSED`. The full message goes to stderr, the client's server log, with the configured password and passphrase redacted.
 - No remote credentials or project files are stored in this repository. Previews stream file contents to compute hashes. Downloads stream to a temporary file beside the local target before renaming it. Uploads stream to a temporary file beside the remote target and may briefly create a backup on FTP replacement. Cleanup is attempted after failure, but a connection loss can prevent it.

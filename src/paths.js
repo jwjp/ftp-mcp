@@ -37,8 +37,8 @@ export function failureMessage(error) {
   return `Remote operation failed${code}. Check connectivity and server settings.`;
 }
 
-// A remote file an upload stages or keeps as a backup. The tools never
-// transfer these, but a listing reports the ones an interrupted upload left.
+// A remote file an upload stages or keeps as a backup. Ordinary file tools
+// never transfer these; a listing reports them for explicit recovery.
 export function isRemoteTransferFile(name) {
   return TRANSFER_TEMP.test(name) && !name.toLowerCase().startsWith('.mcp-download-');
 }
