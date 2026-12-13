@@ -858,6 +858,13 @@ export class FtpWorkspace {
           if (action === 'restore') await client.rename(relative, targetPath, false);
           else await client.remove(relative);
         } catch (error) {
+          // A numeric code is the server's own reply, so nothing happened.
+          // Anything else, such as a lost connection, leaves that unknown.
+          if (typeof error?.code === 'number') {
+            throw new UserError(action === 'restore'
+              ? `The server refused the restore (${error.code}); ${relative} was not renamed to ${targetPath}.`
+              : `The server refused the removal (${error.code}); ${relative} was not removed.`, { cause: error });
+          }
           throw new UserError(`Recovery could not be confirmed; inspect ${relative}${targetPath ? ` and ${targetPath}` : ''} before retrying.`, { cause: error });
         }
         let remaining;

@@ -243,6 +243,20 @@ async function verifyRecovery({ workspace, remote, own, leftovers }) {
   const cleanup = await workspace.previewRecovery('remove', stage);
   assert.equal((await workspace.recover('remove', stage, undefined, cleanup.recoveryToken)).status, 'removed');
   assert.deepEqual(await leftovers(), []);
+
+  // The server may not change a directory without write permission. It says
+  // so, and that is not an unknown result.
+  const locked = `${remote}/locked`;
+  await fs.mkdir(locked);
+  for (const file of [backup, stage]) await fs.writeFile(`${locked}/${file}`, file);
+  own();
+  await fs.chmod(locked, 0o555);
+  const refusedRestore = await workspace.previewRecovery('restore', `locked/${backup}`, 'locked/recovered.txt');
+  await assert.rejects(workspace.recover('restore', `locked/${backup}`, 'locked/recovered.txt', refusedRestore.recoveryToken), /refused the restore \(\d+\)/);
+  const refusedRemoval = await workspace.previewRecovery('remove', `locked/${stage}`);
+  await assert.rejects(workspace.recover('remove', `locked/${stage}`, undefined, refusedRemoval.recoveryToken), /refused the removal \(\d+\)/);
+  assert.deepEqual((await fs.readdir(locked)).sort(), [backup, stage]);
+  await fs.rm(locked, { recursive: true });
 }
 
 // ProFTPD with overwriting disabled moves the target to a backup. Lose the

@@ -113,6 +113,33 @@ test('cleanup refuses a changed upload and reports an uncertain restore', async 
   assert.equal(files.get('site.php').toString(), 'old');
 });
 
+test('a restore token works only for the target that was previewed', async t => {
+  const { workspace, files, requests } = await fixture(t, { [backup]: 'old' });
+  const preview = await workspace.previewRecovery('restore', backup, 'a.php');
+  await assert.rejects(workspace.recover('restore', backup, 'b.php', preview.recoveryToken), /different action or target/);
+  assert.equal(files.get(backup).toString(), 'old');
+  assert.equal(files.has('a.php') || files.has('b.php'), false);
+  assert.equal(requests.some(request => request.startsWith('rename')), false);
+});
+
+test('a refusal by the server is reported as one, not as an unknown result', async t => {
+  const { workspace, files, client } = await fixture(t, { [upload]: 'partial', [backup]: 'old' });
+  const refuse = async () => { throw Object.assign(new Error('550 /home/account: Permission denied'), { code: 550 }); };
+  client.rename = refuse;
+  client.remove = refuse;
+  const restore = await workspace.previewRecovery('restore', backup, 'site.php');
+  await assert.rejects(workspace.recover('restore', backup, 'site.php', restore.recoveryToken), error => {
+    assert.equal(error.message, `The server refused the restore (550); ${backup} was not renamed to site.php.`);
+    assert.equal(error.cause.code, 550);
+    return true;
+  });
+  const cleanup = await workspace.previewRecovery('remove', upload);
+  await assert.rejects(workspace.recover('remove', upload, undefined, cleanup.recoveryToken), {
+    message: `The server refused the removal (550); ${upload} was not removed.`
+  });
+  assert.deepEqual([...files.keys()].sort(), [backup, upload]);
+});
+
 test('a lost cleanup reply is reported as uncertain even if the file is gone', async t => {
   const { workspace, files, client } = await fixture(t, { [upload]: 'partial' });
   const preview = await workspace.previewRecovery('remove', upload);
