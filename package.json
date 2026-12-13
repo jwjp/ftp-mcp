@@ -26,7 +26,7 @@
     "node": ">=22.12"
   },
   "dependencies": {
-    "@modelcontextprotocol/server": "^2.4.0",
+    "@modelcontextprotocol/server": "^2.5.0",
     "basic-ftp": "^6.2.6",
     "ssh2-sftp-client": "^13.0.1",
     "zod": "^4.6.7"
@@ -36,6 +36,6 @@
     "access": "public"
   },
   "devDependencies": {
-    "@modelcontextprotocol/client": "^2.4.0"
+    "@modelcontextprotocol/client": "^2.5.0"
   }
 }
