@@ -46,6 +46,7 @@ Set the following variables in the environment that launches the MCP server. Kee
 | `SFTP_HOST_KEY_SHA256` | Optional for SFTP; trusted SSH host key fingerprint in `SHA256:...` format. Without it, the keys recorded for the server in your `~/.ssh/known_hosts` are trusted |
 | `SFTP_PRIVATE_KEY_FILE` | Optional SFTP private key file path outside `LOCAL_ROOT`; use instead of a password |
 | `SFTP_PASSPHRASE` | Optional passphrase for an encrypted SFTP private key |
+| `SFTP_AGENT` | Optional SFTP login with a key held by an SSH agent, so that no key or passphrase is configured here. `auto` uses `SSH_AUTH_SOCK`, or the OpenSSH agent service on Windows; otherwise the path of the agent's socket or pipe, or `pageant` |
 | `SFTP_TIMEOUT_MS` | Optional SFTP timeout in milliseconds (default 30000) for connecting, for each remote request, and for a download or upload that makes no progress |
 | `REMOTE_EXCLUDE` | Optional comma-separated additional names or relative paths, such as `uploads,logs,cache` |
 | `REMOTE_MAX_FILE_BYTES` | Optional per-file limit; default 10 MiB, maximum 100 MiB |
@@ -53,6 +54,8 @@ Set the following variables in the environment that launches the MCP server. Kee
 | `REMOTE_ALLOW_DELETE` | Optional; `true` adds the single-file delete tools and allows explicit removal of an upload temporary file (default `false`) |
 
 SFTP is SSH File Transfer Protocol, not FTP over TLS. For SFTP, the server's host key must be one you already trust. If you have connected to the server with `ssh` before, its key is in your `~/.ssh/known_hosts` and nothing needs to be set. Otherwise get the SSH host key fingerprint from your hosting provider or another trusted channel and set `SFTP_HOST_KEY_SHA256`, which then is the only key trusted. With neither, the connection is refused and the error shows the fingerprint the server presented, to compare with the trusted one. The server rejects a mismatched host key. Host certificates (`@cert-authority`) and the system-wide `ssh_known_hosts` are not read. FTP sends credentials in plaintext; use SFTP or FTPS if available. The server prints a warning to stderr when it starts with plain FTP. FTPS certificate verification remains enabled.
+
+With `SFTP_AGENT=auto`, the MCP client must pass `SSH_AUTH_SOCK` on to the server, which not every client does; setting `SFTP_AGENT` to the socket path avoids that. The agent is used only to log in and is never forwarded. A server that accepts a password only through a keyboard-interactive prompt gets `REMOTE_PASSWORD` as the answer. One-time codes are not supported.
 
 To test the settings without an MCP client, run the server with `--check` in a terminal that has the variables set:
 
@@ -117,7 +120,7 @@ The Codex desktop app, CLI, and IDE extension share MCP settings. Add the server
 [mcp_servers.remote_workspace]
 command = "node"
 args = ["C:/absolute/path/to/ftp-mcp/src/server.js"]
-env_vars = ["REMOTE_PROTOCOL", "REMOTE_HOST", "REMOTE_USER", "REMOTE_PASSWORD", "REMOTE_ROOT", "LOCAL_ROOT", "REMOTE_PORT", "SFTP_HOST_KEY_SHA256", "SFTP_PRIVATE_KEY_FILE", "SFTP_PASSPHRASE", "SFTP_TIMEOUT_MS", "REMOTE_EXCLUDE", "REMOTE_MAX_FILE_BYTES", "REMOTE_IDLE_TIMEOUT_MS", "REMOTE_ALLOW_DELETE"]
+env_vars = ["REMOTE_PROTOCOL", "REMOTE_HOST", "REMOTE_USER", "REMOTE_PASSWORD", "REMOTE_ROOT", "LOCAL_ROOT", "REMOTE_PORT", "SFTP_HOST_KEY_SHA256", "SFTP_PRIVATE_KEY_FILE", "SFTP_PASSPHRASE", "SFTP_AGENT", "SFTP_TIMEOUT_MS", "REMOTE_EXCLUDE", "REMOTE_MAX_FILE_BYTES", "REMOTE_IDLE_TIMEOUT_MS", "REMOTE_ALLOW_DELETE"]
 ```
 
 Replace the script path and set the required variables locally before starting Codex. `env_vars` forwards named values without storing them in TOML. Restart Codex after changing configuration. `codex mcp list` or `/mcp` shows the server. The same entry may instead go in a trusted project's `.codex/config.toml`. See the [Codex MCP guide](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).

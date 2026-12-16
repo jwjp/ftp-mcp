@@ -131,3 +131,21 @@ wait_for 2222
 verify sftp 2222 fixed
 kill "$server"
 wait "$server" || true
+
+# A server that takes a password only as the answer to a prompt, and a key
+# that only an SSH agent holds.
+/usr/sbin/sshd -D -p 2222 -o PasswordAuthentication=no -o KbdInteractiveAuthentication=yes -o UsePAM=yes -o HostKey=/etc/ssh/ssh_host_ed25519_key &
+server=$!
+wait_for 2222
+node "$here/login.mjs" 2222 prompt
+eval "$(ssh-agent -s)" >/dev/null
+node "$here/login.mjs" 2222 refused
+ssh-keygen -q -t ed25519 -N '' -f /tmp/agent-key
+install -d -m 700 -o fixture -g fixture /home/fixture/.ssh
+install -m 600 -o fixture -g fixture /tmp/agent-key.pub /home/fixture/.ssh/authorized_keys
+ssh-add -q /tmp/agent-key
+rm /tmp/agent-key
+node "$here/login.mjs" 2222 agent
+ssh-agent -k >/dev/null
+kill "$server"
+wait "$server" || true

@@ -8,6 +8,16 @@ export const DEFAULT_SFTP_TIMEOUT_MS = 30_000;
 export const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 const FORMER_NAMES = /^FTP_(HOST|USER|PASS|REMOTE_ROOT|LOCAL_ROOT|SECURE|PORT|EXCLUDE|MAX_FILE_BYTES)$/u;
 
+// The socket or pipe of the SSH agent that SFTP_AGENT names. "auto" is the one
+// ssh itself uses: SSH_AUTH_SOCK, or on Windows the OpenSSH agent service.
+function sshAgent(value, socket, platform = process.platform) {
+  if (value === undefined) return null;
+  if (value.trim().toLowerCase() !== 'auto') return value.trim();
+  if (socket) return socket;
+  if (platform === 'win32') return '\\\\.\\pipe\\openssh-ssh-agent';
+  throw new UserError('SFTP_AGENT is auto, but SSH_AUTH_SOCK is not set for this server. Pass SSH_AUTH_SOCK on in the MCP client, or set SFTP_AGENT to the path of the agent socket.');
+}
+
 // `home` is where the user's .ssh/known_hosts is looked up.
 export function loadConfig(env = process.env, { home = os.homedir() } = {}) {
   // MCP clients often substitute an unset variable reference such as
@@ -54,6 +64,7 @@ export function loadConfig(env = process.env, { home = os.homedir() } = {}) {
   if (allowDelete === undefined) throw new UserError('REMOTE_ALLOW_DELETE must be true or false.');
 
   let sftpPrivateKeyFile = null;
+  let sftpAgent = null;
   let sftpHostKeySha256 = null;
   let sftpKnownHostKeys = [];
   let sftpTimeoutMs = DEFAULT_SFTP_TIMEOUT_MS;
@@ -68,7 +79,8 @@ export function loadConfig(env = process.env, { home = os.homedir() } = {}) {
       sftpPrivateKeyFile = fs.realpathSync.native(sftpPrivateKeyFile);
       if (withinRoot(localRoot, sftpPrivateKeyFile)) throw new UserError('Keep SFTP_PRIVATE_KEY_FILE outside LOCAL_ROOT.');
     }
-    if (!password && !sftpPrivateKeyFile) throw new UserError('Set REMOTE_PASSWORD or SFTP_PRIVATE_KEY_FILE for SFTP.');
+    sftpAgent = sshAgent(env.SFTP_AGENT, env.SSH_AUTH_SOCK);
+    if (!password && !sftpPrivateKeyFile && !sftpAgent) throw new UserError('Set REMOTE_PASSWORD, SFTP_PRIVATE_KEY_FILE, or SFTP_AGENT for SFTP.');
     const fingerprint = env.SFTP_HOST_KEY_SHA256?.replace(/^SHA256:/u, '').replace(/=$/u, '');
     if (fingerprint === undefined) {
       // Without a pinned fingerprint, trust what the user already trusted
@@ -90,7 +102,7 @@ export function loadConfig(env = process.env, { home = os.homedir() } = {}) {
     protocol, host, user, password, port,
     secure: protocol === 'ftps' ? true : protocol === 'ftps-implicit' ? 'implicit' : false,
     remoteRoot: root, localRoot, extra, maxBytes, idleTimeoutMs, allowDelete,
-    sftpPrivateKeyFile, sftpPassphrase: env.SFTP_PASSPHRASE,
+    sftpPrivateKeyFile, sftpPassphrase: env.SFTP_PASSPHRASE, sftpAgent,
     sftpHostKeySha256, sftpKnownHostKeys, sftpTimeoutMs, warnings
   };
 }

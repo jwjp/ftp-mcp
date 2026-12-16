@@ -75,6 +75,10 @@
           "isSecret": true
         },
         {
+          "name": "SFTP_AGENT",
+          "description": "SFTP login through an SSH agent: auto, or the path of its socket or Windows pipe"
+        },
+        {
           "name": "SFTP_TIMEOUT_MS",
           "description": "SFTP inactivity timeout in milliseconds (default 30000)",
           "format": "number"
