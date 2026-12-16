@@ -9,22 +9,18 @@ on:
 permissions:
   contents: read
 jobs:
-  publish:
+  # Runs the code of this repository and of its dependencies, so it gets no
+  # token that could publish anything.
+  verify:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.release.tag_name }}
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
           cache: npm
-      # Trusted publishing needs npm 11.5.1 or newer.
-      - run: npm install -g npm@^11.5.1
       - name: Check that the tag matches package.json
         env:
           TAG: ${{ github.event.release.tag_name }}
@@ -47,10 +43,31 @@ jobs:
         id: package
         uses: ./.github/actions/package-smoke
         timeout-minutes: 5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: ${{ steps.package.outputs.archive }}
+          if-no-files-found: error
+          retention-days: 7
+  # Only uploads the tarball that passed. It installs nothing: trusted
+  # publishing needs npm 11.5.1 or newer, which Node.js 24 brings along.
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: package
       - name: Publish the verified tarball
-        env:
-          ARCHIVE: ${{ steps.package.outputs.archive }}
-        run: npm publish "$ARCHIVE"
+        run: npm publish ./package/*.tgz
   # A separate job, so a failed registry update can be rerun without
   # publishing the npm version again. The registry checks that the npm
   # package's mcpName matches server.json, so npm must go first.
@@ -61,7 +78,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.release.tag_name }}
       # The registry rejects a version npm does not serve yet, and a new

@@ -1,5 +1,5 @@
-# Weekly update PRs for npm dependencies and the GitHub Actions used by the
-# workflows and the local package-smoke action. Each PR runs the test workflow,
+# Weekly update PRs for npm dependencies, the GitHub Actions used by the
+# workflows and the local actions, and the integration suite's Python packages. Each PR runs the test workflow,
 # which main's ruleset requires before merging.
 version: 2
 updates:
@@ -17,8 +17,16 @@ updates:
     directories:
       - /
       - /.github/actions/package-smoke
+      - /.github/actions/mcp-publisher
     schedule:
       interval: weekly
     groups:
       actions:
+        patterns: ["*"]
+  - package-ecosystem: pip
+    directory: /integration
+    schedule:
+      interval: weekly
+    groups:
+      integration:
         patterns: ["*"]
