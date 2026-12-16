@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { isIP } from 'node:net';
 import path from 'node:path';
-import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { Client as FtpClient, FileType } from 'basic-ftp';
 import SftpClient from 'ssh2-sftp-client';
@@ -22,6 +21,14 @@ export const PING_TIMEOUT_MS = 5_000;
 // and verified.
 export const SFTP_CREATE_MODE = 0o666;
 export const SFTP_STAGE_MODE = 0o600;
+
+// A transfer that waits for each reply before its next request moves one
+// piece per round trip, which is slow on a distant server however fast the
+// line is. Keep several requests under way instead. Every SFTP server has to
+// accept 32 KiB in one request, and OpenSSH's own sftp keeps 64 of them
+// outstanding, so this asks less of a server than that does.
+export const SFTP_PIECE_BYTES = 32 * 1024;
+export const SFTP_REQUESTS = 32;
 
 // Node.js TLS verification failures, such as DEPTH_ZERO_SELF_SIGNED_CERT,
 // CERT_HAS_EXPIRED, or ERR_TLS_CERT_ALTNAME_INVALID.
@@ -226,6 +233,8 @@ export class FtpTransport {
 }
 
 export class SftpTransport {
+  // A download whose destination fails leaves the connection usable.
+  stopsReads = true;
   #timeoutError = null;
   // The last staged upload and the mode the server first gave its file.
   #created = null;
@@ -338,20 +347,64 @@ export class SftpTransport {
     };
   }
   async downloadTo(local, relative) {
-    let counted;
+    await this.#run('download', progress => pipeline(this.#readPieces(this.remote(relative), progress), local));
+  }
+  // The content of a remote file in order, with the pieces that follow
+  // already asked for. The number of requests starts small, so a small file
+  // costs few that lie past its end.
+  async *#readPieces(target, progress) {
+    const handle = await this.#request('open', target, 'r');
+    const pending = [];
+    let position = 0;
+    let requests = 2;
     try {
-      await this.#run('download', async progress => {
-        counted = new Transform({ transform(chunk, _encoding, callback) { progress(); callback(null, chunk); } });
-        const delivered = pipeline(counted, local);
-        const received = Promise.resolve().then(() => this.client.get(this.remote(relative), counted)).catch(error => {
-          counted.destroy(error);
-          throw local.errored ?? error;
-        });
-        await Promise.all([delivered, received]);
-      });
+      for (;;) {
+        while (pending.length < requests) {
+          const piece = this.#readPiece(handle, position, progress);
+          // It may fail before its turn comes, or after another one did.
+          piece.catch(() => {});
+          pending.push(piece);
+          position += SFTP_PIECE_BYTES;
+        }
+        const piece = await pending.shift();
+        if (piece.length) yield piece;
+        if (piece.length < SFTP_PIECE_BYTES) return;
+        if (requests < SFTP_REQUESTS) requests++;
+      }
     } finally {
-      counted?.destroy();
+      // Nothing depends on the reply, which would cost a round trip.
+      this.#request('close', handle).catch(() => {});
     }
+  }
+  // One piece, shorter only at the end of the file. A server may answer with
+  // less than it was asked for, and the next piece was requested without
+  // knowing that, so the rest is asked for here until nothing is left.
+  async #readPiece(handle, position, progress) {
+    const piece = Buffer.allocUnsafe(SFTP_PIECE_BYTES);
+    let filled = 0;
+    while (filled < piece.length) {
+      const bytes = await this.#request('read', handle, piece, filled, piece.length - filled, position + filled);
+      progress();
+      if (!bytes) break;
+      filled += bytes;
+    }
+    return piece.subarray(0, filled);
+  }
+  async #writePieces(source, handle, progress) {
+    const pending = [];
+    let position = 0;
+    for await (const chunk of source) {
+      progress();
+      for (let offset = 0; offset < chunk.length; offset += SFTP_PIECE_BYTES) {
+        const length = Math.min(SFTP_PIECE_BYTES, chunk.length - offset);
+        const written = this.#request('write', handle, chunk, offset, length, position).then(progress);
+        written.catch(() => {});
+        pending.push(written);
+        position += length;
+        if (pending.length >= SFTP_REQUESTS) await pending.shift();
+      }
+    }
+    for (const written of pending) await written;
   }
   #request(method, ...args) {
     return new Promise((resolve, reject) => {
@@ -389,36 +442,24 @@ export class SftpTransport {
   newFileMode(relative) { return this.#created?.relative === relative ? this.#created.mode : null; }
   // `replaces` is the existing file the upload is to take the place of.
   async uploadFrom(source, relative, replaces = null) {
-    let counted;
     const target = this.remote(relative);
-    try {
-      await this.#run('upload', async progress => {
-        // ssh2's own write stream would set the mode to exactly what it asked
-        // for, past the umask, so the file is opened here and handed over.
-        // The name is new, and an exclusive open refuses one that exists.
-        const handle = await this.#request('open', target, 'wx', SFTP_CREATE_MODE);
-        this.#created = { relative, mode: await this.#makePrivate(handle, target) };
-        if (replaces !== null) {
-          try { await this.#refuseExposure(handle, target, replaces); }
-          catch (error) {
-            // put() would have closed the file. The caller removes it.
-            await this.#request('close', handle).catch(() => {});
-            throw error;
-          }
-        }
-        counted = Readable.from((async function* () {
-          for await (const chunk of source) {
-            progress();
-            yield chunk;
-          }
-        })(), { objectMode: false });
-        return this.client.put(counted, target, { writeStreamOptions: { handle } });
-      });
-    } catch (error) {
-      throw source.errored ?? error;
-    } finally {
-      counted?.destroy();
-    }
+    await this.#run('upload', async progress => {
+      // ssh2's own write stream would set the mode to exactly what it asked
+      // for, past the umask, so the file is opened here. The name is
+      // new, and an exclusive open refuses one that exists.
+      const handle = await this.#request('open', target, 'wx', SFTP_CREATE_MODE);
+      this.#created = { relative, mode: await this.#makePrivate(handle, target) };
+      try {
+        if (replaces !== null) await this.#refuseExposure(handle, target, replaces);
+        await this.#writePieces(source, handle, progress);
+      } catch (error) {
+        // The caller removes the file.
+        await this.#request('close', handle).catch(() => {});
+        throw error;
+      }
+      // A server may report a failed write, as on a full disk, only here.
+      await this.#request('close', handle);
+    });
   }
   async rename(from, to, replace) {
     const source = this.remote(from);
