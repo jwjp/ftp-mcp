@@ -60,9 +60,40 @@ function sftpAccessError(error, config, presented) {
     return new UserError(`No trusted host key for ${config.host}: SFTP_HOST_KEY_SHA256 is not set, and ~/.ssh/known_hosts has no key for this server.${shown} Confirm the fingerprint through your hosting provider, then set SFTP_HOST_KEY_SHA256 to it, or connect once with ssh to record it.`, { cause: error });
   }
   if (error?.level === 'client-authentication' || message.includes('authentication methods failed')) {
-    return new UserError('SFTP login failed. Check REMOTE_USER and REMOTE_PASSWORD, or SFTP_PRIVATE_KEY_FILE and SFTP_PASSPHRASE.', { cause: error });
+    return new UserError(`SFTP login failed. Check REMOTE_USER and REMOTE_PASSWORD, or SFTP_PRIVATE_KEY_FILE and SFTP_PASSPHRASE.${config.sftpAgent ? ' For SFTP_AGENT, check with ssh-add -l that the agent holds a key the server accepts.' : ''}`, { cause: error });
   }
   return error;
+}
+
+// The login methods to try, in order, as ssh2 asks for the next one with the
+// methods the server still accepts. Some servers take a password only as the
+// answer to a keyboard-interactive prompt. That is tried only if the server
+// does not offer the plain method: otherwise it has just refused the same
+// password, and a second attempt could lock the account.
+export function authMethods({ password, sftpPrivateKeyFile, sftpAgent }) {
+  const methods = ['none'];
+  if (password) methods.push('password');
+  if (sftpPrivateKeyFile) methods.push('publickey');
+  if (sftpAgent) methods.push('agent');
+  if (password) methods.push('keyboard-interactive');
+  let offered = null;
+  return accepted => {
+    offered ??= accepted;
+    const method = methods.shift();
+    if (method !== 'keyboard-interactive') return method ?? false;
+    return offered?.includes(method) && !offered.includes('password') ? method : false;
+  };
+}
+
+// Answers a prompt with the password once, if it asks for one hidden value.
+// Anything else, such as a one-time code, is not known here and stays empty.
+export function passwordPrompt(password) {
+  let answered = false;
+  return (_name, _instructions, _language, prompts, finish) => {
+    const asked = !answered && prompts.length === 1 && !prompts[0].echo;
+    if (asked) answered = true;
+    finish(prompts.map(() => asked ? password : ''));
+  };
 }
 
 // What an MLST reply says about one path, in the shape of a listing entry,
@@ -297,8 +328,22 @@ export class SftpTransport {
       config.privateKey = await fs.readFile(this.config.sftpPrivateKeyFile);
       if (this.config.sftpPassphrase) config.passphrase = this.config.sftpPassphrase;
     }
+    config.authHandler = authMethods(this.config);
+    if (config.password) {
+      config.tryKeyboard = true;
+      this.client.on?.('keyboard-interactive', passwordPrompt(config.password));
+    }
+    let agentError;
+    if (this.config.sftpAgent) {
+      // The agent signs the login. It is never forwarded to the server.
+      config.agent = this.config.sftpAgent;
+      this.client.on?.('error', error => { if (error?.level === 'agent') agentError = error; });
+    }
     try { await this.#run('connection', () => this.client.connect(config)); }
-    catch (error) { throw sftpAccessError(error, this.config, presented); }
+    catch (error) {
+      if (agentError) throw new UserError('The SSH agent named by SFTP_AGENT did not answer. Check that it is running and that this server may use it.', { cause: agentError });
+      throw sftpAccessError(error, this.config, presented);
+    }
     // Without its optional native build, ssh2 hands a packet to the socket
     // in several small writes. TCP then holds the later ones back until the
     // server acknowledges the first, which a server may put off for 40 ms:
