@@ -526,7 +526,7 @@ export class FtpWorkspace {
   // destination: a local file handle to write to, or an array that collects
   // the chunks. tooLarge: the error for more than limit bytes. signal: stops
   // the transfer, which may cost the connection, so an upload that still has
-  // a staged file to remove passes none.
+  // a staged file to remove passes it only to a transport that keeps it.
   async #readRemote(client, relative, entry, { destination, signal, limit = this.config.maxBytes, tooLarge = 'Remote file exceeds REMOTE_MAX_FILE_BYTES.' } = {}) {
     const hash = createHash('sha256');
     let bytes = 0;
@@ -1030,14 +1030,15 @@ export class FtpWorkspace {
         await handle.close();
       }
       stopIfCancelled(signal);
+      const reading = client.stopsReads ? { signal } : {};
       const stagedEntry = await this.#limitStaged(client, relative, current, staged, await this.#remoteEntry(client, staged));
-      const stagedFile = stagedEntry ? await this.#readRemote(client, staged, stagedEntry) : null;
+      const stagedFile = stagedEntry ? await this.#readRemote(client, staged, stagedEntry, reading) : null;
       if (stagedFile?.sha256 !== preview.localSha256) throw new UserError('Staged upload verification failed.');
       stopIfCancelled(signal);
       const latestLocal = await this.localFile(relative);
       if (latestLocal.sha256 !== preview.localSha256) throw new UserError('Local file changed during upload.');
       const targetEntry = await this.#remoteEntry(client, relative);
-      const latestRemote = targetEntry ? await this.#readRemote(client, relative, targetEntry) : null;
+      const latestRemote = targetEntry ? await this.#readRemote(client, relative, targetEntry, reading) : null;
       if ((latestRemote?.sha256 ?? null) !== preview.remoteSha256) throw new UserError('Remote file changed during upload.');
       const permissionWarning = await this.#setMode(client, relative, latestRemote ? { relative, entry: targetEntry } : null, { relative: staged, entry: stagedEntry });
       // The last point to stop at: the rename puts the new file in place.

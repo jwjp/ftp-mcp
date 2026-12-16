@@ -1,16 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
-import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { FileType } from 'basic-ftp';
 import { loadConfig } from '../src/config.js';
 import { UserError } from '../src/paths.js';
-import { SftpTransport } from '../src/transports.js';
+import { SFTP_PIECE_BYTES, SFTP_REQUESTS, SftpTransport } from '../src/transports.js';
 import { FtpWorkspace } from '../src/workspace.js';
 
 const hostKey = Buffer.from('test SSH host key');
@@ -79,22 +77,6 @@ test('SFTP connection loss during rename reports the uncertain target', async ()
   await assert.rejects(transport.rename('stage', 'target', true), error => error === failure);
 });
 
-// Writes chunks to a get() target with a pause before each, as a slow server would.
-function trickle(target, chunks, pauseMs) {
-  return new Promise((resolve, reject) => {
-    target.once('error', reject);
-    (async () => {
-      for (const chunk of chunks) {
-        await sleep(pauseMs);
-        if (target.destroyed) return;
-        target.write(chunk);
-      }
-      target.end();
-      resolve();
-    })();
-  });
-}
-
 function collector() {
   const chunks = [];
   const sink = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk); callback(); } });
@@ -105,8 +87,11 @@ test('SFTP transfers time out on inactivity, not on total duration', async t => 
   const clock = t.mock.timers;
   clock.enable({ apis: ['setTimeout'] });
   let destroyed = 0;
-  const stored = new Map();
-  const chunks = Array.from({ length: 6 }, (_, i) => Buffer.alloc(10, i));
+  const chunks = Array.from({ length: 6 }, (_, i) => Buffer.alloc(SFTP_PIECE_BYTES, i + 1));
+  const files = new Map([['/project/slow.bin', Buffer.concat(chunks)]]);
+  const raw = rawFiles(new Map(), 0o022, files);
+  const { read } = raw;
+  raw.read = (...args) => setImmediate(() => { clock.tick(25); read.apply(raw, args); });
   function* pacedChunks() {
     for (const chunk of chunks) {
       clock.tick(25);
@@ -116,39 +101,32 @@ test('SFTP transfers time out on inactivity, not on total duration', async t => 
   const transport = new SftpTransport({ sftpTimeoutMs: 60 }, {
     client: { destroy() { destroyed++; } },
     async exists() { return 'd'; },
-    async get(_remote, target) {
-      for (const chunk of pacedChunks()) target.write(chunk);
-      target.end();
-    },
-    sftp: rawFiles(),
-    async put(source, remote, options) {
-      // The file is already open, so ssh2 does not set a mode of its own.
-      assert.deepEqual(Object.keys(options.writeStreamOptions), ['handle']);
-      stored.set(remote, Buffer.concat(await source.toArray()));
-    }
+    sftp: raw
   });
   await transport.cd('/project');
-  // Each transfer advances 150 ms with progress every 25 ms.
+  // Each transfer advances at least 150 ms with progress every 25 ms.
   const { sink, data } = collector();
   await transport.downloadTo(sink, 'slow.bin');
   assert.deepEqual(data(), Buffer.concat(chunks));
   await transport.uploadFrom(Readable.from(pacedChunks()), 'up.bin');
-  assert.deepEqual(stored.get('/project/up.bin'), Buffer.concat(chunks));
+  assert.deepEqual(files.get('/project/up.bin'), Buffer.concat(chunks));
   assert.equal(destroyed, 0);
 
   for (const stalled of [
-    { get() { return new Promise(() => {}); } },
-    { sftp: rawFiles(), put() { return new Promise(() => {}); } }
+    { read() {} },
+    { write() {} }
   ]) {
     let closed = 0;
     const stuck = new SftpTransport({ sftpTimeoutMs: 60 }, {
       client: { destroy() { closed++; } },
       async exists() { return 'd'; },
-      ...stalled
+      sftp: Object.assign(rawFiles(), stalled)
     });
     await stuck.cd('/project');
-    const transfer = stalled.get ? stuck.downloadTo(collector().sink, 'x') : stuck.uploadFrom(Readable.from([Buffer.from('x')]), 'x');
+    const transfer = stalled.read ? stuck.downloadTo(collector().sink, 'x') : stuck.uploadFrom(Readable.from([Buffer.from('x')]), 'x');
     const rejection = assert.rejects(transfer, /SFTP (download|upload) timed out after 60 ms without progress/);
+    // Let it get as far as the request that is never answered.
+    await new Promise(resolve => setImmediate(resolve));
     clock.tick(60);
     await rejection;
     assert.equal(closed, 1);
@@ -156,9 +134,10 @@ test('SFTP transfers time out on inactivity, not on total duration', async t => 
 });
 
 test('SFTP download reports the sink error, such as the byte limit', async () => {
+  const raw = rawFiles(new Map(), 0o022, new Map([['/project/big.bin', Buffer.alloc(16)]]));
   const transport = new SftpTransport({}, {
     async exists() { return 'd'; },
-    get(remote, target) { return trickle(target, [Buffer.alloc(8), Buffer.alloc(8)], 1); }
+    sftp: raw
   });
   await transport.cd('/project');
   let bytes = 0;
@@ -169,22 +148,95 @@ test('SFTP download reports the sink error, such as the byte limit', async () =>
     }
   });
   await assert.rejects(transport.downloadTo(limited, 'big.bin'), error => error instanceof UserError && /REMOTE_MAX_FILE_BYTES/.test(error.message));
+  assert.deepEqual(raw.closed, ['/project/big.bin']);
 });
 
-// The raw SFTP requests an upload makes before it hands the open file to
-// put(). A new file gets what it asked for, less the server's umask.
-function rawFiles(modes = new Map(), umask = 0o022) {
+test('SFTP transfers keep several requests under way and put the pieces in order', async () => {
+  const content = Buffer.alloc(SFTP_PIECE_BYTES * 100 + 123);
+  for (let i = 0; i < content.length; i += 4) content.writeUInt32LE(i, Math.min(i, content.length - 4));
+  const files = new Map([['/project/a.bin', content], ['/project/empty', Buffer.alloc(0)]]);
+  const raw = rawFiles(new Map(), 0o022, files);
+  const most = {};
+  for (const name of ['read', 'write']) {
+    const request = raw[name];
+    let active = 0;
+    most[name] = 0;
+    // Replies arrive later and out of order, and a read may return less than
+    // it was asked for, as a server is free to do.
+    raw[name] = (handle, buffer, offset, length, position, callback) => {
+      most[name] = Math.max(most[name], ++active);
+      const some = name === 'read' && length > 5000 && position % 3 === 0 ? 5000 : length;
+      setTimeout(() => {
+        active--;
+        request.call(raw, handle, buffer, offset, some, position, callback);
+      }, position / SFTP_PIECE_BYTES % 3);
+    };
+  }
+  const transport = new SftpTransport({}, { async exists() { return 'd'; }, sftp: raw });
+  await transport.cd('/project');
+  const down = collector();
+  await transport.downloadTo(down.sink, 'a.bin');
+  assert.ok(down.data().equals(content));
+  const empty = collector();
+  await transport.downloadTo(empty.sink, 'empty');
+  assert.equal(empty.data().length, 0);
+  await transport.uploadFrom(Readable.from([content.subarray(0, 70_000), content.subarray(70_000)]), 'b.bin');
+  assert.ok(files.get('/project/b.bin').equals(content));
+  assert.equal(most.write, SFTP_REQUESTS);
+  // How many reads overlap depends on which replies come first.
+  assert.ok(most.read > SFTP_REQUESTS / 2 && most.read <= SFTP_REQUESTS, `${most.read} reads at once`);
+  assert.deepEqual(raw.closed, ['/project/a.bin', '/project/empty', '/project/b.bin']);
+});
+
+test('SFTP transfers report a failed request and close the file', async () => {
+  const files = new Map([['/project/a.bin', Buffer.alloc(SFTP_PIECE_BYTES * 50)]]);
+  const refused = Object.assign(new Error('Failure'), { code: 4 });
+  for (const [name, transfer] of [
+    ['read', transport => transport.downloadTo(collector().sink, 'a.bin')],
+    ['write', transport => transport.uploadFrom(Readable.from([Buffer.alloc(SFTP_PIECE_BYTES * 50)]), 'a.bin')],
+    // A full disk may show only when the file is closed.
+    ['close', transport => transport.uploadFrom(Readable.from([Buffer.from('x')]), 'a.bin')]
+  ]) {
+    const raw = rawFiles(new Map(), 0o022, new Map(files));
+    const request = raw[name];
+    raw[name] = (...args) => {
+      if (name !== 'close' && args[4] < SFTP_PIECE_BYTES * 3) return request.apply(raw, args);
+      if (name === 'close') raw.closed.push('refused');
+      args.at(-1)(refused);
+    };
+    const transport = new SftpTransport({}, { async exists() { return 'd'; }, sftp: raw });
+    await transport.cd('/project');
+    await assert.rejects(transfer(transport), error => error === refused, name);
+    assert.equal(raw.closed.length, 1, name);
+  }
+});
+
+// The raw SFTP requests of a transfer, on files held in memory. A new file
+// gets the mode it asked for, less the server's umask.
+function rawFiles(modes = new Map(), umask = 0o022, files = new Map()) {
   const paths = new Map();
   return {
     opened: [],
     closed: [],
-    path: handle => paths.get(handle),
-    open(remote, flags, mode, callback) {
+    open(remote, flags, mode, callback = mode) {
       const handle = Buffer.from(remote);
       paths.set(handle, remote);
+      if (flags === 'r') return callback(null, handle);
+      files.set(remote, Buffer.alloc(0));
       this.opened.push([flags, mode]);
       modes.set(remote, mode & ~umask);
       callback(null, handle);
+    },
+    read(handle, buffer, offset, length, position, callback) {
+      callback(null, files.get(paths.get(handle)).subarray(position, position + length).copy(buffer, offset));
+    },
+    write(handle, buffer, offset, length, position, callback) {
+      const before = files.get(paths.get(handle));
+      const after = Buffer.alloc(Math.max(before.length, position + length));
+      before.copy(after);
+      buffer.copy(after, position, offset, offset + length);
+      files.set(paths.get(handle), after);
+      callback();
     },
     close(handle, callback) { this.closed.push(paths.get(handle)); callback(); },
     fstat(handle, callback) { callback(null, { mode: 0o100000 | modes.get(paths.get(handle)) }); },
@@ -226,12 +278,7 @@ test('SFTP transport verifies host key and supports single-file workflow', async
       }
       return dir === '/project' ? [...names.values(), { name: 'link', type: 'l', size: 0 }] : [...names.values()];
     },
-    async get(remote, target) { target.end(files.get(remote)); await once(target, 'finish'); },
     get sftp() { return raw; },
-    async put(source, remote, options) {
-      assert.equal(raw.path(options.writeStreamOptions.handle), remote);
-      files.set(remote, Buffer.concat(await source.toArray()));
-    },
     async posixRename(from, to) { files.set(to, files.get(from)); files.delete(from); modes.set(to, modes.get(from)); },
     async rename(from, to) { files.set(to, files.get(from)); files.delete(from); modes.set(to, modes.get(from)); },
     async delete(remote) { files.delete(remote); },
@@ -242,7 +289,7 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   const modes = new Map([['/project/src/a.php', 0o600]]);
   const chmods = [];
   // The server's umask is 002, so it creates files group-writable.
-  const raw = rawFiles(modes, 0o002);
+  const raw = rawFiles(modes, 0o002, files);
   // One path, as a listing of its directory would show it.
   raw.lstat = (remote, callback) => {
     fake.entries(path.posix.dirname(remote)).then(items => {
@@ -315,8 +362,8 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   // whether the server refuses the change, ignores it, or hides the result.
   // Nothing is sent, the file is closed, and no staged file stays behind.
   const { fstat, stat } = raw;
-  const put = fake.put;
-  fake.put = async () => assert.fail('content was sent');
+  const { write } = raw;
+  raw.write = () => assert.fail('content was sent');
   const hidden = (remote, callback) => /mcp-upload/u.test(remote) ? callback(new Error('unsupported')) : stat(remote, callback);
   await fs.writeFile(path.join(local, 'src', 'a.php'), 'private content');
   for (const [mode, replies] of [
@@ -327,16 +374,16 @@ test('SFTP transport verifies host key and supports single-file workflow', async
   ]) {
     Object.assign(raw, { fstat, stat }, replies);
     modes.set('/project/src/a.php', mode);
-    const closed = raw.closed.length;
+    raw.closed.length = 0;
     const exposed = await workspace.previewUpload('src/a.php');
     await assert.rejects(workspace.upload('src/a.php', exposed.uploadToken), error => error instanceof UserError
       && error.message.includes(`(${mode.toString(8)})`) && /before sending any content.*src\/a\.php/u.test(error.message));
-    assert.equal(raw.closed.length, closed + 1);
+    assert.equal(raw.closed.filter(name => name.includes('.mcp-upload-')).length, 1);
     assert.equal(files.get('/project/src/a.php').toString(), 'new');
     assert.deepEqual([...files.keys()].filter(name => name.includes('.mcp-')), []);
   }
   // A server that reports no permissions at all has none to protect.
-  fake.put = put;
+  raw.write = write;
   raw.fstat = raw.stat = (_file, callback) => callback(null, {});
   fake.stat = async () => ({});
   const unreported = await workspace.previewUpload('src/a.php');
