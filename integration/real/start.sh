@@ -117,6 +117,7 @@ for modes in 022:644 002:664 077:600; do
     ssh-keyscan -p 2222 127.0.0.1 > /tmp/known_hosts 2>/dev/null
     ssh-keyscan -H -p 2222 127.0.0.1 > /tmp/known_hosts.hashed 2>/dev/null
     node "$here/host-key.mjs" 2222 "$SFTP_HOST_KEY_SHA256" /tmp/known_hosts /tmp/known_hosts.hashed
+    node "$here/session-end.mjs" 2222
   fi
   kill "$server"
   wait "$server" || true

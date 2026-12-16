@@ -36,7 +36,9 @@ function covers(hosts, name) {
 // A key marked @revoked is never returned. A @cert-authority line is skipped,
 // because host certificates are not checked here.
 export function knownHostKeys(text, host, port = 22) {
-  const name = port === 22 ? host : `[${host}]:${port}`;
+  // ssh looks a name up, and hashes it, in lower case.
+  const lower = host.toLowerCase();
+  const name = port === 22 ? lower : `[${lower}]:${port}`;
   const keys = [];
   const revoked = new Set();
   for (const raw of text.split(/\r?\n/u)) {

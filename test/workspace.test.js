@@ -1432,3 +1432,17 @@ test('an FTP replacement asks about each path with MLST and keeps the permission
     'MLST site/config.php'
   ]);
 });
+
+test('an upload preview asks for the spelling the local file has', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'Src'));
+  await fs.writeFile(path.join(root, 'Src', 'index.php'), 'new');
+  if (!await fs.stat(path.join(root, 'SRC')).catch(() => null)) return t.skip('this file system tells upper from lower case');
+  const workspace = new FtpWorkspace({ remoteRoot: '/', localRoot: root, extra: [], maxBytes: 1024, idleTimeoutMs: 0 }, () => fakeClient(new Map()));
+  for (const wrong of ['Src/INDEX.php', 'src/index.php']) {
+    await assert.rejects(workspace.previewUpload(wrong), /named Src\/index\.php; use that spelling/);
+    await assert.rejects(workspace.previewUploadBatch([wrong]), /named Src\/index\.php; use that spelling/);
+  }
+  assert.equal((await workspace.previewUpload('Src/index.php')).changed, true);
+});
