@@ -11,6 +11,16 @@ test('unexpected errors expose only a safe code to the MCP client', () => {
   }
 });
 
+test('a local file error is not blamed on the server', async () => {
+  const fs = await import('node:fs/promises');
+  const missing = await fs.readFile(new URL('./no-such-file', import.meta.url)).catch(error => error);
+  assert.match(failureMessage(missing), /^Local file operation failed \(ENOENT\)/);
+  assert.match(failureMessage(Object.assign(new Error('write'), { code: 'ENOSPC', syscall: 'write' })), /^Local file operation failed \(ENOSPC\)/);
+  // A connection reports the same syscall and some of the same codes.
+  assert.match(failureMessage(Object.assign(new Error('write'), { code: 'EPIPE', syscall: 'write' })), /^Remote operation failed \(EPIPE\)/);
+  assert.match(failureMessage(Object.assign(new Error('connect'), { code: 'EACCES', syscall: 'connect', address: '192.0.2.1' })), /^Remote operation failed \(EACCES\)/);
+});
+
 test('--check reports the connection and what the tools can see', async () => {
   const config = { protocol: 'sftp', host: 'example.com', port: 22, remoteRoot: '/site', localRoot: '/work/site' };
   const lines = async listing => checkConnection({ config, async list(path) { assert.equal(path, ''); return listing; } });

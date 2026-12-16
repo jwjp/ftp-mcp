@@ -12,7 +12,7 @@ import { FtpWorkspace } from '../src/workspace.js';
 // A workspace behind an MCP client, on a remote directory held in memory.
 // `at` maps a request to what happens while the server answers it.
 async function connected(t, local, remote = {}) {
-  const localRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-cancel-'));
+  const localRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-cancel-')));
   for (const [name, text] of Object.entries(local)) await fs.writeFile(path.join(localRoot, name), text);
   const files = new Map(Object.entries(remote).map(([name, text]) => [name, Buffer.from(text)]));
   const at = {};
@@ -22,14 +22,19 @@ async function connected(t, local, remote = {}) {
     requests.push(`${request} ${name.startsWith('.mcp-') ? 'stage' : name}`);
     await at[request]?.(name);
   };
-  const workspace = new FtpWorkspace({ localRoot, remoteRoot: '/', extra: [], maxBytes: 1024, allowDelete: true }, () => {
+  const workspace = new FtpWorkspace({ localRoot, remoteRoot: '/', extra: [], maxBytes: 1024 * 1024, allowDelete: true }, () => {
     connections++;
     return {
       async access() {}, async cd() {}, async ping() {}, async close() {},
       async list() { return [...files].map(([name, data]) => ({ name, type: FileType.File, size: data.length })); },
       async uploadFrom(source, name) {
         await seen('upload', name);
-        files.set(name, Buffer.concat(await source.toArray()));
+        const chunks = [];
+        for await (const chunk of source) {
+          chunks.push(chunk);
+          await at.chunk?.(name);
+        }
+        files.set(name, Buffer.concat(chunks));
       },
       async downloadTo(target, name) {
         await seen('read', name);
@@ -143,4 +148,45 @@ test('a cancelled download or delete changes nothing, and a compare reads no fur
     assert.deepEqual((await fs.readdir(localRoot)).sort(), ['a.txt', 'b.txt'], name);
     assert.equal(await fs.readFile(path.join(localRoot, 'a.txt'), 'utf8'), 'abc', name);
   }
+});
+
+test('an upload stopped during its transfer sends no more and removes the partial file', async t => {
+  const { workspace, files, requests, at, call, settled, connections } = await connected(t, { 'big.txt': 'x'.repeat(1024 * 1024) }, { 'big.txt': 'old' });
+  t.mock.method(console, 'error', () => {});
+  const { uploadToken } = await workspace.previewUpload('big.txt');
+  const controller = new AbortController();
+  let chunks = 0;
+  at.chunk = async () => {
+    if (++chunks > 1) return;
+    controller.abort();
+    await new Promise(resolve => setTimeout(resolve, 20));
+  };
+  requests.length = 0;
+  await assert.rejects(call('remote_upload', { path: 'big.txt', uploadToken }, { signal: controller.signal }));
+  await settled();
+  assert.ok(chunks < 8, `${chunks} of 16 chunks were sent`);
+  // The partial file is not even read back, and the connection is kept.
+  assert.deepEqual(requests, ['upload stage', 'remove stage']);
+  assert.equal(files.get('big.txt').toString(), 'old');
+  assert.deepEqual([...files.keys()], ['big.txt']);
+  assert.equal(connections(), 1);
+});
+
+test('a shutdown waits for a rename already sent and starts nothing else', async t => {
+  const { workspace, files, at, call } = await connected(t, { 'a.txt': 'a', 'b.txt': 'b' });
+  t.mock.method(console, 'error', () => {});
+  const { uploadToken } = await workspace.previewUploadBatch(['a.txt', 'b.txt']);
+  let renamed = false;
+  let ended;
+  at.rename = async () => {
+    ended = workspace.shutdown();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    renamed = true;
+  };
+  const answer = await call('remote_upload_batch', { uploadToken });
+  await ended;
+  assert.equal(renamed, true);
+  assert.deepEqual(answer.structuredContent.files.map(file => file.path), ['a.txt']);
+  assert.deepEqual([...files.keys()], ['a.txt']);
+  assert.equal((await call('remote_list', {})).isError, true);
 });

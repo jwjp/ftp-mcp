@@ -2,6 +2,7 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { constants } from 'node:os';
 import * as z from 'zod/v4';
 import { loadConfig } from './config.js';
 import { failureMessage, UserError } from './paths.js';
@@ -137,7 +138,9 @@ export function redact(text, secrets) {
 
 function tool(name, workspace, fn, format = result) {
   return async (args, context) => {
-    const signal = context?.mcpReq?.signal;
+    // A call stops when the client cancels it and when the session ends.
+    const signals = [context?.mcpReq?.signal, workspace.stopping].filter(Boolean);
+    const signal = signals.length ? AbortSignal.any(signals) : undefined;
     try { return format(await fn(args, signal)); }
     catch (error) {
       // The client drops the answer to a call it cancelled, so the log is
@@ -279,7 +282,13 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync.native(import
     } else {
       // The client closes stdin to end the session. Close the idle remote
       // connection then, or its socket would keep the process running.
-      for (const event of ['end', 'close']) process.stdin.once(event, () => { workspace.close(); });
+      for (const event of ['end', 'close']) process.stdin.once(event, () => { workspace.shutdown(); });
+      // A client that does not see the process end soon after that sends
+      // SIGTERM. Finish or undo the step in progress first. A second signal
+      // ends the process at once.
+      for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+        process.once(name, () => { workspace.shutdown().finally(() => process.exit(128 + constants.signals[name])); });
+      }
       await serveStdio(() => createServer(workspace));
     }
   } catch (error) {

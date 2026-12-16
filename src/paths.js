@@ -34,6 +34,11 @@ export class UserError extends Error {}
 // server text, which may echo paths or account details.
 export function failureMessage(error) {
   const code = typeof error?.code === 'number' || /^[A-Z][A-Z0-9_]{1,31}$/u.test(error?.code ?? '') ? ` (${error.code})` : '';
+  // Only file system errors name a path. A failed write to an open file does
+  // not, but a full or read-only disk has codes a connection never reports.
+  if ((typeof error?.path === 'string' && error.syscall) || /^(ENOSPC|EDQUOT|EROFS)$/u.test(error?.code ?? '')) {
+    return `Local file operation failed${code}. Check that the local file and folder are writable and not in use by another program, and that the disk has space.`;
+  }
   return `Remote operation failed${code}. Check connectivity and server settings.`;
 }
 

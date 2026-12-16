@@ -190,7 +190,9 @@ Each MCP process runs one upload or download at a time. Other MCP processes, edi
 
 ### Cancelled calls
 
-When the MCP client cancels a call, because you stopped it or the client's time limit passed, the server stops at the next safe point. A call still waiting for its turn never starts. An upload stops before the rename and removes its temporary file, a batch starts no further file, and a download or deletion stops before it changes anything. A transfer already running is finished first, and a rename or deletion already sent is completed. The client gets no answer to a cancelled call, so after cancelling an upload, preview the files again: those already uploaded show `changed: false`. How far the call came is written to stderr.
+When the MCP client cancels a call, because you stopped it or the client's time limit passed, the server stops at the next safe point. A call still waiting for its turn never starts. An upload stops sending, removes its temporary file, and leaves the target as it was; a batch starts no further file; and a download or deletion stops before it changes anything. Only the read that verifies an uploaded file is finished first. A rename or deletion already sent is completed.
+
+The same happens to a call in progress when the session ends, because the client closed the server's input or sent `SIGTERM`, `SIGINT`, or `SIGHUP`. A client may end the process for good a few seconds later, and on Windows a signal ends it at once. Temporary files left behind that way are reported as `leftovers`. The client gets no answer to a cancelled call, so after cancelling an upload, preview the files again: those already uploaded show `changed: false`. How far the call came is written to stderr.
 
 ### Permissions
 

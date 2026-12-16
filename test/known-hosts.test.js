@@ -38,6 +38,7 @@ test('known_hosts keys are found by name, port, pattern, and hashed name', () =>
   assert.deepEqual(keys('example.com', 2200), []);
   assert.deepEqual(keys('ample.com'), []);
   assert.deepEqual(keys('hidden.example.com'), [{ type: 'ecdsa-sha2-nistp256', sha256: fingerprint('hashed') }]);
+  assert.deepEqual(keys('Hidden.Example.com'), keys('hidden.example.com'));
   assert.deepEqual(keys('hidden.example.com', 2222), [{ type: 'ssh-ed25519', sha256: fingerprint('hashed port') }]);
   assert.deepEqual(keys('db.internal.example'), [{ type: 'ssh-ed25519', sha256: fingerprint('wildcard') }]);
   assert.deepEqual(keys('secret.internal.example'), []);

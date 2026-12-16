@@ -43,9 +43,9 @@ async function writeAll(handle, chunk) {
 }
 
 // A client that gave up on a call, or whose user stopped it, gets no answer
-// to it and may go on to try again. Stop then, but only between requests and
-// before a change takes effect: cutting a request off would leave its result
-// unknown and cost the connection that cleans up.
+// to it and may go on to try again. Stop then, but only before a change takes
+// effect: cutting such a request off would leave its result unknown. A
+// transfer is stopped in a way that keeps the connection that cleans up.
 function stopIfCancelled(signal) {
   if (signal?.aborted) throw new UserError('Cancelled by the client.');
 }
@@ -112,6 +112,7 @@ export class FtpWorkspace {
   #clientQueue = Promise.resolve();
   #idle = null;
   #closed = false;
+  #stopping = new AbortController();
   // Parent directories already checked during the current operation, per
   // connection. Checking each once saves a LIST per level on every lookup;
   // a server-side change between checks was never excluded anyway.
@@ -215,6 +216,18 @@ export class FtpWorkspace {
       clearTimeout(idle.timer);
       await closeQuietly(idle.client);
     }
+  }
+
+  // Aborts when the session ends.
+  get stopping() { return this.#stopping.signal; }
+
+  // End the session. A call in progress stops at its next safe point, as a
+  // cancelled one does, and removes its temporary file. Resolves once no call
+  // is left, so the process can exit without cutting a replacement in half.
+  async shutdown() {
+    this.#stopping.abort();
+    await this.close();
+    await Promise.all([this.pendingWrite, this.#clientQueue]);
   }
 
   // What the listing of its parent says about component `i` of a path, or
@@ -403,7 +416,7 @@ export class FtpWorkspace {
         }
         stopIfCancelled(signal);
         hashed++;
-        const [localFile, remoteFile] = [await this.localFile(child), await this.readRemote(client, child)];
+        const [localFile, remoteFile] = [await this.localFile(child), await this.readRemote(client, child, signal)];
         entry.status = localFile.sha256 === remoteFile?.sha256 ? 'same' : 'differs';
         return true;
       };
@@ -511,12 +524,16 @@ export class FtpWorkspace {
   }
 
   // destination: a local file handle to write to, or an array that collects
-  // the chunks. tooLarge: the error for more than limit bytes.
-  async #readRemote(client, relative, entry, destination, limit = this.config.maxBytes, tooLarge = 'Remote file exceeds REMOTE_MAX_FILE_BYTES.') {
+  // the chunks. tooLarge: the error for more than limit bytes. signal: stops
+  // the transfer, which may cost the connection, so an upload that still has
+  // a staged file to remove passes none.
+  async #readRemote(client, relative, entry, { destination, signal, limit = this.config.maxBytes, tooLarge = 'Remote file exceeds REMOTE_MAX_FILE_BYTES.' } = {}) {
     const hash = createHash('sha256');
     let bytes = 0;
     const sink = new Writable({
       write(chunk, _encoding, callback) {
+        try { stopIfCancelled(signal); }
+        catch (error) { return callback(error); }
         bytes += chunk.length;
         if (bytes > limit) return callback(new UserError(tooLarge));
         hash.update(chunk);
@@ -533,9 +550,9 @@ export class FtpWorkspace {
     return { sha256: hash.digest('hex'), bytes };
   }
 
-  async readRemote(client, relative) {
+  async readRemote(client, relative, signal) {
     const entry = await this.#remoteEntry(client, relative);
-    return entry ? this.#readRemote(client, relative, entry) : null;
+    return entry ? this.#readRemote(client, relative, entry, { signal }) : null;
   }
 
   async #openLocal(relative) {
@@ -550,11 +567,14 @@ export class FtpWorkspace {
     return { file, handle: await fs.open(file, 'r'), mode: stat.mode & 0o777 };
   }
 
-  async *#localChunks(handle, { reuseBuffer = false } = {}) {
+  // An aborted signal ends the chunks early, as if the file were shorter. An
+  // upload then completes as a transfer and leaves a working connection to
+  // remove the partial file with. Its caller must check the signal.
+  async *#localChunks(handle, { reuseBuffer = false, signal } = {}) {
     let remaining = this.config.maxBytes;
     const chunkBytes = reuseBuffer ? LOCAL_HASH_CHUNK_BYTES : CHUNK_BYTES;
     const scratch = reuseBuffer ? Buffer.allocUnsafe(Math.min(chunkBytes, remaining + 1)) : null;
-    for (;;) {
+    while (!signal?.aborted) {
       const length = Math.min(chunkBytes, remaining + 1);
       const chunk = scratch ?? Buffer.allocUnsafe(length);
       const { bytesRead } = await handle.read(chunk, 0, length);
@@ -595,7 +615,7 @@ export class FtpWorkspace {
         if (Number.isSafeInteger(entry.size) && entry.size !== local.bytes) {
           throw new UserError(`Local file differs. Its SHA-256 is ${local.sha256}; replacing it discards the local changes. Tell the user, and pass this hash as expectedLocalSha256 only once they agree.`);
         }
-        const remote = await this.#readRemote(client, relative, entry);
+        const remote = await this.#readRemote(client, relative, entry, { signal });
         const latest = await this.localFile(relative);
         if (latest.sha256 === remote.sha256) return { path: relative, status: 'unchanged', ...remote };
         if (latest.sha256 === null) throw new UserError('Local file changed during download; retry after reviewing it.');
@@ -608,7 +628,7 @@ export class FtpWorkspace {
       let unchanged;
       try {
         let remote;
-        try { remote = await this.#readRemote(client, relative, entry, handle); }
+        try { remote = await this.#readRemote(client, relative, entry, { destination: handle, signal }); }
         finally { await handle.close(); }
         const latest = await this.localFile(relative);
         if (latest.sha256 === remote.sha256) {
@@ -637,21 +657,34 @@ export class FtpWorkspace {
 
   async previewUpload(relative, signal) {
     relative = safePath(relative, this.config.extra);
-    const local = await this.localFile(relative);
-    if (local.sha256 === null) throw new UserError('Local file does not exist.');
+    const local = await this.#uploadSource(relative);
     return this.withClient(async client => {
-      const { changed, record, shown } = await this.#preview(client, relative, local);
+      const { changed, record, shown } = await this.#preview(client, relative, local, signal);
       return { ...shown, uploadToken: changed ? issue(this.previews, record) : null };
     }, signal);
   }
 
+  // The local file an upload preview is about. On a file system that ignores
+  // case, INDEX.php opens index.php, and the upload would create a second
+  // file under the wrong name on a server that does not.
+  async #uploadSource(relative) {
+    const local = await this.localFile(relative);
+    if (local.sha256 === null) throw new UserError('Local file does not exist.');
+    const base = await fs.realpath(this.config.localRoot);
+    const actual = path.relative(base, await fs.realpath(local.file)).split(path.sep).join('/');
+    if (actual !== relative && actual.toLowerCase() === relative.toLowerCase()) {
+      throw new UserError(`The local file is named ${actual}; use that spelling.`);
+    }
+    return local;
+  }
+
   // What an upload of one file would do, as stored for the upload (record)
   // and as returned to the caller (shown).
-  async #preview(client, relative, local) {
+  async #preview(client, relative, local, signal) {
     // A file in a new remote directory has no remote version yet. The
     // directories are created only by the approved upload.
     const createDirectories = await this.#missingDirectories(client, relative);
-    const remote = createDirectories.length ? null : await this.readRemote(client, relative);
+    const remote = createDirectories.length ? null : await this.readRemote(client, relative, signal);
     const localSha256 = local.sha256;
     const remoteSha256 = remote?.sha256 ?? null;
     const remoteBytes = remote?.bytes ?? null;
@@ -680,15 +713,13 @@ export class FtpWorkspace {
     };
     const locals = [];
     for (const relative of relatives) {
-      const local = await named(relative, () => this.localFile(relative));
-      if (local.sha256 === null) throw new UserError(`${relative}: Local file does not exist.`);
-      locals.push(local);
+      locals.push(await named(relative, () => this.#uploadSource(relative)));
     }
     return this.withClient(async client => {
       const previews = [];
       for (const [index, relative] of relatives.entries()) {
         stopIfCancelled(signal);
-        previews.push(await named(relative, () => this.#preview(client, relative, locals[index])));
+        previews.push(await named(relative, () => this.#preview(client, relative, locals[index], signal)));
       }
       const changed = previews.filter(preview => preview.changed);
       return {
@@ -753,7 +784,7 @@ export class FtpWorkspace {
       if (!entry) throw new UserError('Remote file does not exist.');
       if (Number.isSafeInteger(entry.size) && entry.size > limit) throw new UserError(tooLarge);
       const chunks = [];
-      const remote = await this.#readRemote(client, relative, entry, chunks, limit, tooLarge);
+      const remote = await this.#readRemote(client, relative, entry, { destination: chunks, signal, limit, tooLarge });
       const data = Buffer.concat(chunks);
       let text;
       try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data); }
@@ -769,7 +800,7 @@ export class FtpWorkspace {
     if (!this.config.allowDelete) throw new UserError('Remote deletion is disabled; set REMOTE_ALLOW_DELETE=true to enable it.');
     relative = safePath(relative, this.config.extra);
     return this.withClient(async client => {
-      const remote = await this.readRemote(client, relative);
+      const remote = await this.readRemote(client, relative, signal);
       if (!remote) throw new UserError('Remote file does not exist.');
       return { path: relative, ...remote, deleteToken: issue(this.deletions, { relative, ...remote }) };
     }, signal);
@@ -783,7 +814,7 @@ export class FtpWorkspace {
       return this.withClient(async client => {
         // Delete only the version the preview showed. Another writer can
         // still change the file between this check and the deletion.
-        const current = await this.readRemote(client, relative);
+        const current = await this.readRemote(client, relative, signal);
         if (current?.sha256 !== preview.sha256) throw new UserError('Remote file changed since the preview.');
         stopIfCancelled(signal);
         await client.remove(relative);
@@ -818,7 +849,7 @@ export class FtpWorkspace {
       }
       const entry = await this.#remoteEntry(client, relative);
       if (!entry) throw new UserError('The leftover file does not exist.');
-      const snapshot = await this.#readRemote(client, relative, entry);
+      const snapshot = await this.#readRemote(client, relative, entry, { signal });
       return {
         action, leftoverPath: relative, ...(targetPath ? { targetPath } : {}),
         ...snapshot,
@@ -846,7 +877,7 @@ export class FtpWorkspace {
       return this.withClient(async client => {
         const entry = await this.#remoteEntry(client, relative);
         if (!entry) throw new UserError('The leftover file disappeared since the preview.');
-        const current = await this.#readRemote(client, relative, entry);
+        const current = await this.#readRemote(client, relative, entry, { signal });
         if (current.sha256 !== preview.sha256 || current.bytes !== preview.bytes) {
           throw new UserError('The leftover file changed since the preview.');
         }
@@ -992,12 +1023,13 @@ export class FtpWorkspace {
     try {
       const { handle } = await this.#openLocal(relative);
       if (!handle) throw new UserError('Local file changed during upload.');
-      const source = Readable.from(this.#localChunks(handle), { objectMode: false });
+      const source = Readable.from(this.#localChunks(handle, { signal }), { objectMode: false });
       try { await client.uploadFrom(source, staged, current ? relative : null); }
       finally {
         source.destroy();
         await handle.close();
       }
+      stopIfCancelled(signal);
       const stagedEntry = await this.#limitStaged(client, relative, current, staged, await this.#remoteEntry(client, staged));
       const stagedFile = stagedEntry ? await this.#readRemote(client, staged, stagedEntry) : null;
       if (stagedFile?.sha256 !== preview.localSha256) throw new UserError('Staged upload verification failed.');
