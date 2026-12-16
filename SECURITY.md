@@ -17,4 +17,4 @@ Examples of what counts as a vulnerability:
 - A password, passphrase, or private key appears in a tool result or in the log.
 - A remote file is replaced or deleted although it changed since the preview.
 
-The [README](README.md) describes limits that are known and cannot be closed from the client, such as another writer changing a file between the last check and the rename.
+[How it works](docs/how-it-works.md) describes limits that are known and cannot be closed from the client, such as another writer changing a file between the last check and the rename.
