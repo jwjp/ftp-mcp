@@ -8,6 +8,12 @@ Uploads first create the directories the preview listed, one at a time, outermos
 
 A timeout or lost rename reply is an uncertain outcome: inspect the remote target and any reported temporary or backup file before retrying. An interruption can leave a temporary or backup file. Use a separate deployment or backup process when interruption cannot be tolerated.
 
+### Changes made on the server since the download
+
+The checks above notice a change made after the preview. For one made before it, the server remembers the SHA-256 of each file when its two copies were last the same: after a download, an upload, or a preview or compare by content that found them equal. If the remote file has another hash at the next preview, `remoteChangedSinceSync` is `true`: someone changed it, and the local copy may lack that change. Reading the file with `remote_read` does not reset this, since looking at a change does not merge it, so it stays `true` until the merged file is uploaded. To notice a further change meanwhile, compare the preview's `remoteSha256` with the `sha256` that `remote_read` returned for the version you merged. The upload itself is not refused.
+
+The hashes are held only in the MCP process. After a restart, or for a file this session has not seen in sync, the value is `null`. It is `false` for a file that does not exist on the server.
+
 ### Replacing an existing file
 
 For FTP/FTPS replacement, the server is first asked to rename the temporary file over the existing target, which keeps the target name present throughout on servers that allow it. If the server refuses with a permanent error such as `550`, the old file is moved to a backup name and the temporary file takes its place, which leaves a brief interval when the target name is absent. If that final rename fails, the server checks whether the target is absent before attempting to restore the backup. If it cannot confirm the result, it reports the target and backup paths for inspection. The server keeps the backup until it verifies the final file and reports the backup location if verification or cleanup fails. For SFTP replacement, the server must support the `posix-rename@openssh.com` extension.
@@ -59,6 +65,7 @@ Check the file with `sudo sshd -t` and have the SSH service load it. Files uploa
 
 - Paths stay beneath fixed local and remote roots. Parent traversal, absolute paths, control characters, excluded entries, and discovered symlinks are rejected. Colons and trailing dots are rejected everywhere, and reserved device names such as `NUL` or `con.php` on Windows, so Windows aliases (`.env::$DATA`, `.mcp.json.`) cannot reach an excluded file. Existing local paths are also checked under their resolved name, which catches 8.3 short names such as `NODE_M~1`.
 - Each read and upload is limited by `REMOTE_MAX_FILE_BYTES`. Reads stop when the limit is exceeded, even if the server reports an incorrect size. File data is hashed and transferred in chunks. The server rejects a transfer that ends before the file size reported by the directory listing.
+- A deletion, or the creation of a directory, whose reply is lost is reported as unconfirmed, because the server may have carried it out.
 - An SFTP connection or request that exceeds `SFTP_TIMEOUT_MS`, or a transfer that moves no data for that long, closes its connection. A large file that keeps transferring is not cut off. If a rename times out, inspect the remote target before retrying because the server may have completed the rename.
 - A server may reject names this server accepts. ProFTPD as packaged by Debian, for example, refuses any command whose path has `*` in a directory name (`DenyFilter \*.*/`), so such an upload fails with `ECONNRESET` and changes nothing.
 - Remote symlink detection depends on the server listing and cannot prevent a server-side path change between validation and transfer.

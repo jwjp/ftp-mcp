@@ -4,9 +4,24 @@ The [README](../README.md#file-workflow) shows the usual order of download, edit
 
 ## Results
 
-Each tool declares an output schema and returns its result as `structuredContent`, with the same JSON in a text block for clients that read only text. `remote_read` puts the file's text in a second text block of its own, unescaped, after the JSON of its other fields. A listed `size` is `null` when the server's listing gives none.
+Each tool declares an output schema and returns its result as `structuredContent`, with the same JSON in a text block for clients that read only text. `remote_read` puts the file's text in a second text block of its own, unescaped, after the JSON of its other fields, and `remote_preview_upload` does the same with a `diff`. A listed `size` is `null` when the server's listing gives none.
 
 The tools leave out symlinks, excluded entries, and names they do not accept, such as `a:b.txt`. So that such a file is not taken for missing, `remote_list` gives their number as `hidden`, and `remote_compare` as `localHidden` and `remoteHidden`. The number is for the whole directory, not the page, and the field is absent when there are none. A recursive compare counts the directories each call examines for the first time, so adding up the calls gives the total. The files that `remote_list` names as `leftovers` are not in `hidden`.
+
+## Downloading several files
+
+`remote_download_batch({"paths":["src/a.php","src/b.php"]})` downloads up to 20 named files over one connection. Each entry of `files` has the status `downloaded`, `unchanged`, or `localDiffers`. The last is a local file with other content, which was kept: `localSha256` is its hash, to pass to `remote_download` once you decided to discard it. Any other failure, such as a file that does not exist, stops the batch with `status` `stopped`, `failed`, and `notAttempted`, as for a batch upload. Files already downloaded stay.
+
+## Showing what an upload changes
+
+`remote_preview_upload({"path":"src/a.php","diff":true})` adds a unified `diff` from the remote version to the local one. It puts text of both files into the conversation, so it is left out unless asked for. When there is none to show, `diff` is `null` and `diffOmitted` gives the reason:
+
+- `unchanged`, or `newFile` when the remote file does not exist
+- `notText`: one of the files is not UTF-8 text
+- `lineEndingsOnly`: the files differ only in CRLF and LF line endings
+- `tooLarge`: a file over 1 MiB, more than 2,000 changed lines, or a diff over 64 KiB
+
+The upload token is the same with and without a diff. A batch preview has no diffs; preview a file on its own to see one.
 
 ## Comparing a directory
 

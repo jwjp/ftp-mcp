@@ -170,6 +170,20 @@ await withClient({ REMOTE_ALLOW_DELETE: 'true', ...(ca ? { NODE_EXTRA_CA_CERTS: 
   assert.equal(reused.isError, true);
   assert.match(reused.content[0].text, /^Run remote_preview_upload_batch again/);
 
+  // Several files with one call. One was edited since its upload, and is kept.
+  await fs.rm(path.join(localRoot, 'batch', 'one.txt'));
+  await fs.writeFile(path.join(localRoot, 'batch', 'two.txt'), 'TWO');
+  const fetched = await invoke('remote_download_batch', { paths: ['batch/one.txt', 'batch/two.txt'] });
+  assert.deepEqual(fetched.files, [
+    { path: 'batch/one.txt', status: 'downloaded', sha256: hash('one'), bytes: 3 },
+    { path: 'batch/two.txt', status: 'localDiffers', localSha256: hash('TWO') }
+  ]);
+  assert.equal(await fs.readFile(path.join(localRoot, 'batch', 'one.txt'), 'utf8'), 'one');
+  const shown = await call('remote_preview_upload', { path: 'batch/two.txt', diff: true });
+  assert.ok(!shown.isError, shown.content[0]?.text);
+  assert.equal(shown.structuredContent.remoteChangedSinceSync, false);
+  assert.match(shown.content[1].text, /^--- remote\/batch\/two\.txt\n[^]*-two\n[^]*\+TWO\n/);
+
   // Delete one remote file after previewing exactly that version.
   const deletion = await invoke('remote_preview_delete', { path: 'obsolete.txt' });
   assert.equal(deletion.sha256, hash(Buffer.from('remove me')));

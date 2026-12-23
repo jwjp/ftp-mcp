@@ -230,6 +230,54 @@ async function verifyUncertainRename({ workspace, remote, local, config, own, le
   await fs.rm(`${local}/${name}`);
 }
 
+// Someone else edits a file between the download and the upload preview.
+async function verifyRemoteChange({ workspace, remote, local, own }) {
+  await fs.writeFile(`${remote}/shared.txt`, 'one\ntwo\n');
+  await fs.writeFile(`${remote}/other.txt`, 'other');
+  await fs.writeFile(`${local}/other.txt`, 'mine');
+  own();
+  const batch = await workspace.downloadBatch(['shared.txt', 'other.txt']);
+  assert.deepEqual(batch.files.map(file => file.status), ['downloaded', 'localDiffers']);
+  assert.equal(await read(`${local}/other.txt`), 'mine');
+  await fs.writeFile(`${local}/shared.txt`, 'one\n2\n');
+  const preview = () => workspace.previewUpload('shared.txt', undefined, { diff: true });
+  const mine = await preview();
+  assert.equal(mine.remoteChangedSinceSync, false);
+  assert.match(mine.diff, /\n one\n-two\n\+2\n$/);
+  await fs.writeFile(`${remote}/shared.txt`, 'ONE\ntwo\n');
+  own();
+  const theirs = await preview();
+  assert.equal(theirs.remoteChangedSinceSync, true);
+  assert.match(theirs.diff, /\n-ONE\n/);
+  await workspace.upload('shared.txt', theirs.uploadToken);
+  await fs.writeFile(`${local}/shared.txt`, 'three\n');
+  assert.equal((await preview()).remoteChangedSinceSync, false);
+}
+
+// The connection ends after the server deleted a file but before the reply.
+async function verifyUncertainDelete({ remote, config, own }) {
+  await fs.writeFile(`${remote}/gone.txt`, 'gone');
+  own();
+  const faulted = new FtpWorkspace(config, () => {
+    const client = createTransport(config);
+    const remove = client.remove.bind(client);
+    client.remove = async name => {
+      await remove(name);
+      if (config.protocol === 'sftp') client.client.client.destroy();
+      else client.client.close();
+      throw Object.assign(new Error('Connection lost.'), { code: 'ECONNRESET' });
+    };
+    return client;
+  });
+  try {
+    const { deleteToken } = await faulted.previewDelete('gone.txt');
+    await assert.rejects(faulted.delete('gone.txt', deleteToken), /could not be confirmed.*gone\.txt/);
+  } finally {
+    await faulted.close();
+  }
+  await assert.rejects(fs.stat(`${remote}/gone.txt`), { code: 'ENOENT' });
+}
+
 async function verifyRecovery({ workspace, remote, own, leftovers }) {
   const backup = '.mcp-backup-11111111-2222-3333-4444-555555555555.tmp';
   const stage = '.mcp-upload-11111111-2222-3333-4444-555555555555.tmp';
@@ -423,6 +471,8 @@ async function verify() {
   assert.equal((await workspace.delete('obsolete.txt', deletion.deleteToken)).status, 'deleted');
   await assert.rejects(fs.stat(`${remote}/obsolete.txt`), { code: 'ENOENT' });
 
+  await verifyRemoteChange({ workspace, remote, local, own });
+  await verifyUncertainDelete({ remote, config, own });
   await verifyInterruptedUpload({ workspace, remote, local, config, own, put, leftovers });
   await verifyInterruptedDownload({ workspace, remote, local, config, own });
   await verifyUncertainRename({ workspace, remote, local, config, own, leftovers });

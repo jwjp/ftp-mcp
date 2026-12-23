@@ -8,14 +8,15 @@ import path from 'node:path';
 // pnpm loads the hooks in .pnpmfile.mjs or .pnpmfile.cjs, also when it only
 // runs a script. The id_* names are the private keys ssh-keygen writes.
 // direnv runs .envrc once the user allowed it, which a project already in
-// use may have, and the file often holds secrets as well.
+// use may have, and the file often holds secrets as well. Git runs the hooks
+// in .husky once husky was set up in the project.
 // Each of the agent and editor entries can start an MCP server, run a hook
 // or task, or load a plugin from the project folder.
 const DEFAULT_EXCLUDES = [
   '.git', '.hg', '.env', 'node_modules', 'vendor',
   '.ssh', '.netrc', '.git-credentials', '.htpasswd', '.npmrc', '.pypirc', '.pgpass',
   '.aws', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ecdsa_sk', 'id_ed25519', 'id_ed25519_sk',
-  '.yarnrc', '.yarnrc.yml', '.pnpmfile.cjs', '.pnpmfile.mjs', '.envrc',
+  '.yarnrc', '.yarnrc.yml', '.pnpmfile.cjs', '.pnpmfile.mjs', '.envrc', '.husky',
   '.mcp.json', '.claude', '.codex', '.cursor', '.gemini', '.vscode',
   '.aider.conf.yml', '.amazonq', '.clinerules', '.continue', '.idea', '.junie', '.kiro', '.opencode', 'opencode.json', 'opencode.jsonc',
   '.qwen', '.roo', '.trae', '.windsurf', '.zed'
@@ -29,6 +30,14 @@ const TRANSFER_TEMP = /^\.mcp-(?:upload|backup|download)-[0-9a-f-]{36}\.tmp$/iu;
 const WINDOWS_DEVICE = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(\.|$)/iu;
 
 export class UserError extends Error {}
+
+// A client that gave up on a call, or whose user stopped it, gets no answer
+// to it and may go on to try again. Stop then, but only before a change takes
+// effect: cutting such a request off would leave its result unknown. A
+// transfer is stopped in a way that keeps the connection that cleans up.
+export function stopIfCancelled(signal) {
+  if (signal?.aborted) throw new UserError('Cancelled by the client.');
+}
 
 // Error codes such as 550 or ECONNREFUSED help the caller without exposing
 // server text, which may echo paths or account details.
@@ -68,14 +77,47 @@ export function relativePath(value, { allowRoot = false, platform = process.plat
   return value;
 }
 
+// Whether a name matches a rule in which "*" stands for any characters and "?"
+// for one. After a mismatch only the last "*" takes one character more, so
+// the time stays short for every rule and name. A regular expression would
+// try all combinations, and a server chooses the names it lists.
+function matchesName(rule, name) {
+  const [wanted, given] = [[...rule], [...name]];
+  let r = 0;
+  let star = -1;
+  let resume = 0;
+  for (let n = 0; n < given.length;) {
+    if (wanted[r] === '*') {
+      star = r++;
+      resume = n;
+    } else if (r < wanted.length && (wanted[r] === '?' || wanted[r] === given[n])) {
+      r++;
+      n++;
+    } else if (star >= 0) {
+      r = star + 1;
+      n = ++resume;
+    } else return false;
+  }
+  while (wanted[r] === '*') r++;
+  return r === wanted.length;
+}
+
+// A file system or server may store an accented letter or a Korean syllable
+// as one character or as its parts. Both spell the same name.
+const comparable = text => text.normalize('NFC').toLowerCase();
+
 export function excluded(value, extra = []) {
-  const lower = value.toLowerCase();
+  const lower = comparable(value);
   const parts = lower.split('/');
   if (parts.some(part => part.startsWith('.env.') || TRANSFER_TEMP.test(part))) return true;
   if (DEFAULT_EXCLUDED_PATHS.some(rule => `/${lower}/`.includes(`/${rule}/`))) return true;
-  return [...DEFAULT_EXCLUDES, ...extra].some(item => {
-    const rule = item.toLowerCase();
-    return rule.includes('/') ? lower === rule || lower.startsWith(`${rule}/`) : parts.includes(rule);
+  if (DEFAULT_EXCLUDES.some(name => parts.includes(name))) return true;
+  return extra.some(item => {
+    const rule = comparable(item);
+    if (!rule.includes('/')) return parts.some(part => matchesName(rule, part));
+    // A path covers itself and everything below it.
+    const names = rule.split('/');
+    return names.length <= parts.length && names.every((name, i) => matchesName(name, parts[i]));
   });
 }
 

@@ -2,7 +2,7 @@
 
 A local stdio MCP server for AI coding work on projects reachable through **FTP or SFTP**. Explicit and implicit FTPS are also supported. It works with any project language or framework and exposes file-level tools for listing, comparing, reading, downloading, guarded uploads, and explicit recovery of interrupted uploads. The single-file delete tools appear only when `REMOTE_ALLOW_DELETE=true`.
 
-The server has no recursive sync, directory deletion, or shell execution tool. Deleting single files is off by default. In version 0.2, the tool names changed from `ftp_*` to `remote_*` to reflect SFTP support.
+The server has no recursive sync, directory deletion, or shell execution tool. Deleting single files is off by default.
 
 ## Requirements
 
@@ -30,7 +30,7 @@ cd ftp-mcp
 npm ci
 ```
 
-The MCP examples below use the GitHub checkout. After a global npm install, set the MCP command to `ftp-workspace-mcp` and omit the script path and `node` argument.
+The MCP examples below use the globally installed command. From a checkout, or if a client on Windows cannot start the command, use `node` as the command and the absolute path of `src/server.js` as its first argument.
 
 ## Configuration
 
@@ -50,7 +50,8 @@ Set the following variables in the environment that launches the MCP server. Kee
 | `SFTP_PASSPHRASE` | Optional passphrase for an encrypted SFTP private key |
 | `SFTP_AGENT` | Optional SFTP login with a key held by an SSH agent, so that no key or passphrase is configured here. `auto` uses `SSH_AUTH_SOCK`, or the OpenSSH agent service on Windows; otherwise the path of the agent's socket or pipe, or `pageant` |
 | `SFTP_TIMEOUT_MS` | Optional SFTP timeout in milliseconds (default 30000) for connecting, for each remote request, and for a download or upload that makes no progress |
-| `REMOTE_EXCLUDE` | Optional comma-separated additional names or relative paths, such as `uploads,logs,cache` |
+| `FTP_TIMEOUT_MS` | Optional; the same for FTP and FTPS, in milliseconds (default 30000) |
+| `REMOTE_EXCLUDE` | Optional comma-separated additional names or relative paths, such as `uploads,var/cache,*.log`. `*` and `?` match within one name |
 | `REMOTE_MAX_FILE_BYTES` | Optional per-file limit; default 10 MiB, maximum 100 MiB |
 | `REMOTE_IDLE_TIMEOUT_MS` | Optional; how long an unused remote connection stays open for reuse, in milliseconds (default 30000; `0` connects for every tool call) |
 | `REMOTE_ALLOW_DELETE` | Optional; `true` adds the single-file delete tools and allows explicit removal of an upload temporary file (default `false`) |
@@ -80,8 +81,8 @@ Example personal configuration for SFTP (replace the paths and set the reference
   "mcpServers": {
     "remote-workspace": {
       "type": "stdio",
-      "command": "node",
-      "args": ["/absolute/path/to/ftp-mcp/src/server.js"],
+      "command": "ftp-workspace-mcp",
+      "args": [],
       "env": {
         "REMOTE_PROTOCOL": "sftp",
         "REMOTE_HOST": "${MY_REMOTE_HOST}",
@@ -104,7 +105,7 @@ The `${NAME}` syntax is resolved by the Copilot harness. For key authentication,
 Claude Code can launch this same stdio server. Set the environment variables from the table above in the environment that starts Claude Code. From the **local project directory you want to edit**, register the server at local scope:
 
 ```sh
-claude mcp add --scope local --transport stdio remote-workspace -- node /absolute/path/to/ftp-mcp/src/server.js
+claude mcp add --scope local --transport stdio remote-workspace -- ftp-workspace-mcp
 claude mcp get remote-workspace
 ```
 
@@ -118,9 +119,8 @@ The Codex desktop app, CLI, and IDE extension share MCP settings. Add the server
 
 ```toml
 [mcp_servers.remote_workspace]
-command = "node"
-args = ["C:/absolute/path/to/ftp-mcp/src/server.js"]
-env_vars = ["REMOTE_PROTOCOL", "REMOTE_HOST", "REMOTE_USER", "REMOTE_PASSWORD", "REMOTE_ROOT", "LOCAL_ROOT", "REMOTE_PORT", "SFTP_HOST_KEY_SHA256", "SFTP_PRIVATE_KEY_FILE", "SFTP_PASSPHRASE", "SFTP_AGENT", "SFTP_TIMEOUT_MS", "REMOTE_EXCLUDE", "REMOTE_MAX_FILE_BYTES", "REMOTE_IDLE_TIMEOUT_MS", "REMOTE_ALLOW_DELETE"]
+command = "ftp-workspace-mcp"
+env_vars = ["REMOTE_PROTOCOL", "REMOTE_HOST", "REMOTE_USER", "REMOTE_PASSWORD", "REMOTE_ROOT", "LOCAL_ROOT", "REMOTE_PORT", "SFTP_HOST_KEY_SHA256", "SFTP_PRIVATE_KEY_FILE", "SFTP_PASSPHRASE", "SFTP_AGENT", "SFTP_TIMEOUT_MS", "FTP_TIMEOUT_MS", "REMOTE_EXCLUDE", "REMOTE_MAX_FILE_BYTES", "REMOTE_IDLE_TIMEOUT_MS", "REMOTE_ALLOW_DELETE"]
 ```
 
 Replace the script path and set the required variables locally before starting Codex. `env_vars` forwards named values without storing them in TOML. Restart Codex after changing configuration. `codex mcp list` or `/mcp` shows the server. The same entry may instead go in a trusted project's `.codex/config.toml`. See the [Codex MCP guide](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
@@ -130,9 +130,11 @@ Replace the script path and set the required variables locally before starting C
 1. `remote_list({"path":""})`, then list only relevant subdirectories. Each page returns up to 200 allowed entries sorted by name, with case-sensitive ordering. When `truncated` is `true`, pass `nextCursor` as `cursor` with the same `path` to get the next page. Each page reads the current directory, so files added or renamed at or before the cursor may be missed.
 2. `remote_download({"path":"src/example.php"})`. If a local copy differs, the tool returns its SHA-256; compare it before replacing it with `expectedLocalSha256`. Replacing it discards the local changes, and the server's instructions tell the agent to tell you first. This is guidance, not a lock: an MCP client that asks before each tool call is what makes the agent wait for you. When the server lists another size than the local file has, the tool takes them as differing without reading the remote file; otherwise it reads the file and compares the contents.
 
+   For several files, `remote_download_batch({"paths":["src/a.php","src/b.php"]})` downloads up to 20 named files. It never replaces a local file that differs: it keeps that file, reports it as `localDiffers`, and goes on. Any other failure stops the batch.
+
    To see the remote version without replacing the local file, for example when both were changed, call `remote_read({"path":"src/example.php"})`. It returns the file's text exactly, with its line endings and any byte order mark, and its `sha256` and `bytes`, and writes nothing locally. It reads only UTF-8 text up to 64 KiB, or `REMOTE_MAX_FILE_BYTES` if that is smaller, so the text fits in one tool result; a larger or binary file is refused, and `remote_download` handles it. The text goes into the conversation, so read only files you would also open locally.
 3. Edit and test locally.
-4. `remote_preview_upload({"path":"src/example.php"})`. Review the path and both hashes. It returns an `uploadToken` when content differs. `createDirectories` lists remote parent directories that do not exist yet; the upload creates them.
+4. `remote_preview_upload({"path":"src/example.php"})`. Review the path and both hashes, or add `"diff":true` to see what the upload changes in a text file. It returns an `uploadToken` when content differs. `remoteChangedSinceSync` is `true` when someone changed the file on the server after your last download or upload in this session: uploading would discard that change, so merge it first, and check that `remoteSha256` is still the version you merged. It is `null` when the session cannot tell, for example after a restart. `createDirectories` lists remote parent directories that do not exist yet; the upload creates them.
 5. `remote_upload({"path":"src/example.php","uploadToken":"..."})` within ten minutes. A changed local or remote file invalidates the preview, and so does a listed directory that someone else created in the meantime. The result lists any `createdDirectories`.
 
 For several files, `remote_preview_upload_batch({"paths":["src/a.php","src/b.php"]})` previews up to 20 named files and returns one `uploadToken` for those that differ, and `remote_upload_batch({"uploadToken":"..."})` uploads them one after another. Each file is checked and verified exactly as a single upload is. The batch stops at the first file that fails: the error names the files uploaded before it, the reason, and the files not attempted, and carries the same as structured content (`status` is `stopped`, with `files`, `failed`, and `notAttempted`). The files already uploaded stay uploaded, so a batch is not all-or-nothing. Files are always named one by one; there is no directory sync.
