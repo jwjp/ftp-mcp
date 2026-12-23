@@ -85,6 +85,12 @@ function recoveryRequest(action, leftoverPath, targetPath, { extra, allowDelete 
 // nothing. Anything else, such as a lost connection, leaves that unknown.
 const refused = error => typeof error?.code === 'number';
 
+// The error for a request that may have been carried out all the same. What
+// is known of the reason, such as a timeout, comes first.
+function unconfirmed(error, message) {
+  return new UserError(error instanceof UserError ? `${error.message} ${message}` : message, { cause: error });
+}
+
 // The refusal to replace a local file, which names the version it has.
 function differs(localSha256) {
   return Object.assign(new UserError(`Local file differs. Its SHA-256 is ${localSha256}; replacing it discards the local changes. Tell the user, and pass this hash as expectedLocalSha256 only once they agree.`), { localSha256 });
@@ -708,7 +714,7 @@ export class FtpWorkspace {
         try { await client.remove(relative); }
         catch (error) {
           if (refused(error)) throw new UserError(`The server refused the deletion (${error.code}); ${relative} was not deleted.`, { cause: error });
-          throw new UserError(`Delete could not be confirmed; list the directory of ${relative} before retrying, because the file may be gone.`, { cause: error });
+          throw unconfirmed(error, `Delete could not be confirmed; list the directory of ${relative} before retrying, because the file may be gone.`);
         }
         let remaining;
         try { remaining = await this.entry(client, relative); }
@@ -771,7 +777,7 @@ export class FtpWorkspace {
               ? `The server refused the restore (${error.code}); ${relative} was not renamed to ${targetPath}.`
               : `The server refused the removal (${error.code}); ${relative} was not removed.`, { cause: error });
           }
-          throw new UserError(`Recovery could not be confirmed; inspect ${relative}${targetPath ? ` and ${targetPath}` : ''} before retrying.`, { cause: error });
+          throw unconfirmed(error, `Recovery could not be confirmed; inspect ${relative}${targetPath ? ` and ${targetPath}` : ''} before retrying.`);
         }
         let remaining;
         let restored;
@@ -811,7 +817,7 @@ export class FtpWorkspace {
           try { await client.mkdir(directory); }
           catch (error) {
             if (refused(error)) throw error;
-            throw new UserError(`Creating remote directory ${directory} could not be confirmed; it may exist now.`, { cause: error });
+            throw unconfirmed(error, `Creating remote directory ${directory} could not be confirmed; it may exist now.`);
           }
           created.push(directory);
           this.#verified.get(client)?.add(directory);

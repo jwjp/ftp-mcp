@@ -8,7 +8,7 @@ import test from 'node:test';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { FileType } from 'basic-ftp';
 import { loadConfig } from '../src/config.js';
-import { excluded } from '../src/paths.js';
+import { excluded, UserError } from '../src/paths.js';
 import { createServer } from '../src/server.js';
 import { DIFF_INPUT_BYTES } from '../src/text.js';
 import { FtpTransport } from '../src/transports.js';
@@ -66,9 +66,15 @@ test('a preview says when the server changed since the two copies were in sync',
   assert.equal(await changed('a.php'), false);
   put('a.php', 'v2 theirs');
   assert.equal(await changed('a.php'), true);
-  // Looking at the remote version does not merge it.
-  await workspace.read('a.php');
-  assert.equal(await changed('a.php'), true);
+  // Looking at the remote version does not merge it. The hashes tell whether
+  // the server still has the version that was looked at.
+  const seen = await workspace.read('a.php');
+  const merged = await workspace.previewUpload('a.php');
+  assert.deepEqual([merged.remoteChangedSinceSync, merged.remoteSha256], [true, seen.sha256]);
+  put('a.php', 'v3 theirs');
+  const later = await workspace.previewUpload('a.php');
+  assert.equal(later.remoteChangedSinceSync, true);
+  assert.notEqual(later.remoteSha256, seen.sha256);
   const batch = await workspace.previewUploadBatch(['a.php', 'b.php']);
   assert.deepEqual(batch.files.map(file => file.remoteChangedSinceSync), [true, null]);
 
@@ -185,7 +191,11 @@ test('a delete without a reply is reported as uncertain, and a refusal as one', 
   fake.remove = async () => { throw refusal(550); };
   await assert.rejects(remove(), /refused the deletion \(550\); a\.php was not deleted/);
   fake.remove = async name => { files.delete(name); throw lost(); };
-  await assert.rejects(remove(), /could not be confirmed.*a\.php.*may be gone/);
+  await assert.rejects(remove(), { message: /^Delete could not be confirmed;.*a\.php.*may be gone/ });
+  // A timeout is still named as the reason.
+  files.set('a.php', Buffer.from('a'));
+  fake.remove = async () => { throw new UserError('SFTP cleanup timed out.'); };
+  await assert.rejects(remove(), { message: /^SFTP cleanup timed out\. Delete could not be confirmed;/ });
 });
 
 test('a directory whose creation got no reply is named, and a refused one is not', async t => {
@@ -198,6 +208,9 @@ test('a directory whose creation got no reply is named, and a refused one is not
   assert.equal(dirs.size, 0);
   fake.mkdir = async name => { dirs.add(name); throw lost(); };
   await assert.rejects(upload(), /Creating remote directory n could not be confirmed; it may exist now\./);
+  dirs.clear();
+  fake.mkdir = async () => { throw new UserError('SFTP directory creation timed out.'); };
+  await assert.rejects(upload(), { message: /^SFTP directory creation timed out\. Creating remote directory n could not be confirmed;/ });
 });
 
 test('REMOTE_EXCLUDE takes wildcards within a name and refuses what could never match', async t => {
@@ -216,6 +229,25 @@ test('REMOTE_EXCLUDE takes wildcards within a name and refuses what could never 
     assert.throws(() => rules(`ok,${bad}`), error => error.message.includes(`REMOTE_EXCLUDE entry "${bad}" is not valid`), bad);
   }
   assert.equal(excluded('.husky/pre-commit'), true);
+});
+
+test('an exclusion matches a name however its characters are composed', () => {
+  for (const rule of ['비밀.txt', '비밀.*', '비?.txt', 'CAFÉ/비밀.txt']) {
+    for (const [from, to] of [['NFC', 'NFD'], ['NFD', 'NFC'], ['NFC', 'NFC']]) {
+      assert.equal(excluded('café/비밀.txt'.normalize(to), [rule.normalize(from)]), true, `${rule} ${from} ${to}`);
+    }
+  }
+  assert.equal(excluded('비밀번호.txt'.normalize('NFD'), ['비밀.txt', '비?.txt']), false);
+});
+
+test('a wildcard rule backtracks correctly and stays fast on any name', () => {
+  for (const [rule, name, expected] of [
+    ['*ab*abc', 'xabyababc', true], ['*ab*abc', 'xabyabab', false], ['a*', 'a', true], ['*', 'x', true], ['a**b', 'ab', true],
+    ['?', '😀', true], ['??', 'a', false], ['a?c*', 'abc', true], ['a?c', 'ac', false], ['*.log', '.log', true]
+  ]) assert.equal(excluded(name, [rule]), expected, `${rule} ${name}`);
+  const start = performance.now();
+  assert.equal(excluded('a'.repeat(4000), [`${'*a'.repeat(50)}*b`]), false);
+  assert.ok(performance.now() - start < 2000);
 });
 
 test('FTP_TIMEOUT_MS sets the timeout of FTP connections', async t => {

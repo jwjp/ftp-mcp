@@ -10,7 +10,7 @@ A timeout or lost rename reply is an uncertain outcome: inspect the remote targe
 
 ### Changes made on the server since the download
 
-The checks above notice a change made after the preview. For one made before it, the server remembers the SHA-256 of each file when its two copies were last the same: after a download, an upload, or a preview or compare by content that found them equal. If the remote file has another hash at the next preview, `remoteChangedSinceSync` is `true`: someone changed it, and the local copy may lack that change. Reading the file with `remote_read` does not reset this, since looking at a change does not merge it, so it stays `true` until the merged file is uploaded. The upload itself is not refused.
+The checks above notice a change made after the preview. For one made before it, the server remembers the SHA-256 of each file when its two copies were last the same: after a download, an upload, or a preview or compare by content that found them equal. If the remote file has another hash at the next preview, `remoteChangedSinceSync` is `true`: someone changed it, and the local copy may lack that change. Reading the file with `remote_read` does not reset this, since looking at a change does not merge it, so it stays `true` until the merged file is uploaded. To notice a further change meanwhile, compare the preview's `remoteSha256` with the `sha256` that `remote_read` returned for the version you merged. The upload itself is not refused.
 
 The hashes are held only in the MCP process. After a restart, or for a file this session has not seen in sync, the value is `null`. It is `false` for a file that does not exist on the server.
 

@@ -77,29 +77,47 @@ export function relativePath(value, { allowRoot = false, platform = process.plat
   return value;
 }
 
-// A rule with "*" or "?" as a regular expression. Neither matches a "/", so a
-// rule without one is about a single name, like any other rule. Listings ask
-// about every entry, so each rule is translated once.
-const wildcards = new Map();
-function wildcard(rule) {
-  let expression = wildcards.get(rule);
-  if (!expression) {
-    const source = rule.replace(/[.+^${}()|[\]\\]/gu, '\\$&').replace(/\*/gu, '[^/]*').replace(/\?/gu, '[^/]');
-    expression = new RegExp(`^${source}${rule.includes('/') ? '(?:/|$)' : '$'}`, 'u');
-    wildcards.set(rule, expression);
+// Whether a name matches a rule in which "*" stands for any characters and "?"
+// for one. After a mismatch only the last "*" takes one character more, so
+// the time stays short for every rule and name. A regular expression would
+// try all combinations, and a server chooses the names it lists.
+function matchesName(rule, name) {
+  const [wanted, given] = [[...rule], [...name]];
+  let r = 0;
+  let star = -1;
+  let resume = 0;
+  for (let n = 0; n < given.length;) {
+    if (wanted[r] === '*') {
+      star = r++;
+      resume = n;
+    } else if (r < wanted.length && (wanted[r] === '?' || wanted[r] === given[n])) {
+      r++;
+      n++;
+    } else if (star >= 0) {
+      r = star + 1;
+      n = ++resume;
+    } else return false;
   }
-  return expression;
+  while (wanted[r] === '*') r++;
+  return r === wanted.length;
 }
 
+// A file system or server may store an accented letter or a Korean syllable
+// as one character or as its parts. Both spell the same name.
+const comparable = text => text.normalize('NFC').toLowerCase();
+
 export function excluded(value, extra = []) {
-  const lower = value.toLowerCase();
+  const lower = comparable(value);
   const parts = lower.split('/');
   if (parts.some(part => part.startsWith('.env.') || TRANSFER_TEMP.test(part))) return true;
   if (DEFAULT_EXCLUDED_PATHS.some(rule => `/${lower}/`.includes(`/${rule}/`))) return true;
-  return [...DEFAULT_EXCLUDES, ...extra].some(item => {
-    const rule = item.toLowerCase();
-    if (/[*?]/u.test(rule)) return rule.includes('/') ? wildcard(rule).test(lower) : parts.some(part => wildcard(rule).test(part));
-    return rule.includes('/') ? lower === rule || lower.startsWith(`${rule}/`) : parts.includes(rule);
+  if (DEFAULT_EXCLUDES.some(name => parts.includes(name))) return true;
+  return extra.some(item => {
+    const rule = comparable(item);
+    if (!rule.includes('/')) return parts.some(part => matchesName(rule, part));
+    // A path covers itself and everything below it.
+    const names = rule.split('/');
+    return names.length <= parts.length && names.every((name, i) => matchesName(name, parts[i]));
   });
 }
 

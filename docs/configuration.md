@@ -19,3 +19,5 @@ Entries in `REMOTE_EXCLUDE` match a name anywhere in the path or, with a `/`, a 
 ## Changes from versions before 0.12
 
 Versions before 0.12 also read `FTP_*` names. They are no longer read, and `REMOTE_PROTOCOL` no longer defaults to `ftps`. The server refuses to start while one of the old names is set, so that an exclusion or a size limit is not dropped unnoticed. Rename `FTP_PASS` to `REMOTE_PASSWORD`, `FTP_REMOTE_ROOT` to `REMOTE_ROOT`, `FTP_LOCAL_ROOT` to `LOCAL_ROOT`, and `FTP_HOST`, `FTP_USER`, `FTP_PORT`, `FTP_EXCLUDE`, and `FTP_MAX_FILE_BYTES` to the same name with `REMOTE_`. Replace `FTP_SECURE` with `REMOTE_PROTOCOL`: `true` or unset becomes `ftps`, `false` becomes `ftp`, and `implicit` becomes `ftps-implicit`.
+
+In version 0.2, the tool names changed from `ftp_*` to `remote_*`.
