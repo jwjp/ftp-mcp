@@ -6,10 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { FileType } from 'basic-ftp';
+import { COMPARE_HASH_LIMIT, COMPARE_TREE_DIRECTORIES } from '../src/compare.js';
 import { loadConfig } from '../src/config.js';
+import { LIST_LIMIT } from '../src/listing.js';
 import { localPath, safePath, UserError } from '../src/paths.js';
 import { FtpTransport } from '../src/transports.js';
-import { COMPARE_HASH_LIMIT, COMPARE_TREE_DIRECTORIES, FtpWorkspace, LIST_LIMIT } from '../src/workspace.js';
+import { FtpWorkspace } from '../src/workspace.js';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
 
@@ -290,7 +292,7 @@ test('read returns a remote file exactly and leaves the local copy alone', async
 test('read refuses a file over its limit, from the listing or while reading', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ftp-mcp-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const { READ_LIMIT_BYTES } = await import('../src/workspace.js');
+  const { READ_LIMIT_BYTES } = await import('../src/text.js');
   const files = new Map([['big.txt', Buffer.alloc(READ_LIMIT_BYTES + 1, 'a')], ['fits.txt', Buffer.alloc(READ_LIMIT_BYTES, 'a')]]);
   const fake = fakeClient(files);
   let downloads = 0;

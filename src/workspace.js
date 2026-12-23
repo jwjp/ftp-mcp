@@ -3,29 +3,20 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { FileType } from 'basic-ftp';
+import { compareDirectories } from './compare.js';
 import { DEFAULT_IDLE_TIMEOUT_MS } from './config.js';
-import { failureMessage, isRemoteTransferFile, localPath, relativePath, safePath, UserError } from './paths.js';
+import { byName, LIST_LIMIT, visible } from './listing.js';
+import { failureMessage, isRemoteTransferFile, localPath, relativePath, safePath, stopIfCancelled, UserError } from './paths.js';
+import { decodeText, DIFF_INPUT_BYTES, READ_LIMIT_BYTES, uploadDiff } from './text.js';
 import { createTransport } from './transports.js';
 
 const CHUNK_BYTES = 64 * 1024;
 const LOCAL_HASH_CHUNK_BYTES = 1024 * 1024;
-export const LIST_LIMIT = 200;
-// Same-size file pairs hashed per remote_compare page when hash is true.
-export const COMPARE_HASH_LIMIT = 20;
-// Directories one recursive remote_compare lists on the remote side per call:
-// the way to the start, the start, and the way back to a cursor included.
-// Each costs a LIST. A deep start path or cursor may exceed the limit while
-// revisiting its ancestors and examining one new directory to move forward.
-export const COMPARE_TREE_DIRECTORIES = 50;
-// Files one remote_preview_upload_batch may name. Each is read in full on
-// both sides, so the limit bounds how long one call can take.
-export const UPLOAD_BATCH_LIMIT = 20;
-// The most remote_read returns. A tool result goes into the conversation:
-// Claude Code warns above 10,000 tokens and stops at 25,000 by default, and
-// 64 KiB of code or of Korean text stays below that.
-export const READ_LIMIT_BYTES = 64 * 1024;
-// Local files whose sizes a compare asks for at the same time.
-const LOCAL_STAT_GROUP = 64;
+// Files one batch may name. Each is read in full, for an upload on both
+// sides, so the limit bounds how long one call can take.
+export const BATCH_LIMIT = 20;
+// Files whose last version in sync this session remembers.
+const SYNCED_LIMIT = 10_000;
 
 // Closing a connection cannot undo a completed transfer. Do not turn a
 // successful upload into a failure that prompts an unsafe retry.
@@ -41,16 +32,6 @@ async function writeAll(handle, chunk) {
     offset += bytesWritten;
   }
 }
-
-// A client that gave up on a call, or whose user stopped it, gets no answer
-// to it and may go on to try again. Stop then, but only before a change takes
-// effect: cutting such a request off would leave its result unknown. A
-// transfer is stopped in a way that keeps the connection that cleans up.
-function stopIfCancelled(signal) {
-  if (signal?.aborted) throw new UserError('Cancelled by the client.');
-}
-
-const byName = (a, b) => a < b ? -1 : Number(a > b);
 
 // A preview's token works once, within ten minutes, for the path it was
 // issued for; a batch has no path of its own. A store keeps the 100 newest.
@@ -79,6 +60,57 @@ function recoveryPath(value, extra) {
   const parent = path.posix.dirname(relative);
   safePath(parent === '.' ? '' : parent, extra, { allowRoot: true });
   return { relative, kind: name.toLowerCase().startsWith('.mcp-backup-') ? 'backup' : 'upload' };
+}
+
+// The checked paths of one recovery. Its preview and the recovery itself
+// apply the same rules. targetPath is null for a removal.
+function recoveryRequest(action, leftoverPath, targetPath, { extra, allowDelete }) {
+  const { relative, kind } = recoveryPath(leftoverPath, extra);
+  if (action === 'restore') {
+    if (kind !== 'backup') throw new UserError('Only a backup file can be restored.');
+    const target = safePath(targetPath, extra);
+    if (path.posix.dirname(target) !== path.posix.dirname(relative)) {
+      throw new UserError('Restore a backup only to a file in its own directory.');
+    }
+    return { relative, targetPath: target };
+  }
+  if (action !== 'remove') throw new UserError('Choose restore or remove for recovery.');
+  if (!allowDelete) throw new UserError('Remote cleanup is disabled; set REMOTE_ALLOW_DELETE=true to enable it.');
+  if (kind !== 'upload') throw new UserError('A backup may be the only copy of the previous file; restore it or inspect it with another client.');
+  if (targetPath !== undefined) throw new UserError('Do not name a target when removing an upload temporary file.');
+  return { relative, targetPath: null };
+}
+
+// A numeric code is the server's own reply, so the request it refused did
+// nothing. Anything else, such as a lost connection, leaves that unknown.
+const refused = error => typeof error?.code === 'number';
+
+// The refusal to replace a local file, which names the version it has.
+function differs(localSha256) {
+  return Object.assign(new UserError(`Local file differs. Its SHA-256 is ${localSha256}; replacing it discards the local changes. Tell the user, and pass this hash as expectedLocalSha256 only once they agree.`), { localSha256 });
+}
+
+// The files a batch names, checked, in the order given.
+function batchPaths(paths, extra) {
+  if (!Array.isArray(paths) || paths.length < 1 || paths.length > BATCH_LIMIT) {
+    throw new UserError(`Name between 1 and ${BATCH_LIMIT} files.`);
+  }
+  const relatives = paths.map(item => safePath(item, extra));
+  if (new Set(relatives).size !== relatives.length) throw new UserError('Name each file once.');
+  return relatives;
+}
+
+// The error for a batch that stopped at `relative`. It says how far the batch
+// came in words and, as details, in the shape of a result, so a client need
+// not take paths out of a sentence. `before` are the sentences about the
+// files that were finished.
+function batchStopped(error, { before, files, relative, notAttempted, advice }) {
+  const reason = error instanceof UserError ? error.message : failureMessage(error);
+  const rest = notAttempted.length ? `Not attempted: ${notAttempted.join(', ')}.` : '';
+  const message = [...before, `${relative} failed: ${reason}`, rest, advice].filter(Boolean).join(' ');
+  const stopped = new UserError(message, { cause: error });
+  stopped.details = { status: 'stopped', files, failed: { path: relative, reason }, notAttempted };
+  return stopped;
 }
 
 // A connection as one operation uses it, noting in `state` whether any of its
@@ -117,6 +149,11 @@ export class FtpWorkspace {
   // connection. Checking each once saves a LIST per level on every lookup;
   // a server-side change between checks was never excluded anyway.
   #verified = new WeakMap();
+  // The hash of each file when its two copies were last known to be the same
+  // in this session: after a download, an upload, or a comparison. If the
+  // server has another version by the time of an upload preview, someone else
+  // changed it, and the local file may lack that change.
+  #synced = new Map();
 
   constructor(config, clientFactory = () => createTransport(config)) {
     this.config = config;
@@ -269,12 +306,6 @@ export class FtpWorkspace {
     return parts.slice(existing, -1).map((_, i) => parts.slice(0, existing + i + 1).join('/'));
   }
 
-  // The entries of a listing of `relative` that the tools may see. The rest
-  // are symlinks, excluded entries, and names the tools do not accept.
-  #visible(relative, listing) {
-    return listing.filter(item => !item.name.includes('/') && item.type !== FileType.SymbolicLink && !safeExcluded(relative, item.name, this.config.extra));
-  }
-
   async list(relative = '', cursor = '', signal) {
     relative = safePath(relative, this.config.extra, { allowRoot: true });
     return this.withClient(async client => {
@@ -287,11 +318,11 @@ export class FtpWorkspace {
       // version of the target under a backup name. The tools exclude both, so
       // without this nobody would learn that they exist.
       const leftovers = listing.filter(item => item.type === FileType.File && isRemoteTransferFile(item.name)).map(item => item.name).sort();
-      const visible = this.#visible(relative, listing);
+      const shown = visible(relative, listing, this.config.extra);
       // Counted for the whole directory, like the leftovers, on every page.
       // Without it a file the tools cannot show looks like one that is gone.
-      const hidden = listing.length - visible.length - leftovers.length;
-      const allowed = visible.filter(item => item.name > cursor).sort((a, b) => byName(a.name, b.name));
+      const hidden = listing.length - shown.length - leftovers.length;
+      const allowed = shown.filter(item => item.name > cursor).sort((a, b) => byName(a.name, b.name));
       const page = allowed.slice(0, LIST_LIMIT);
       const truncated = allowed.length > LIST_LIMIT;
       return {
@@ -305,214 +336,24 @@ export class FtpWorkspace {
     }, signal);
   }
 
-  // Allowed entries of one local directory by name, and how many others it
-  // has (hidden). The entries are null if the directory does not exist.
-  // Reading the names is quick; the sizes are what takes time in a large
-  // directory. `sized` false leaves them out, for #localSizes to fill in
-  // for the names a caller goes on to use.
-  async #localEntries(relative, sized = true) {
-    const directory = relative ? await localPath(this.config.localRoot, relative, this.config.extra) : await fs.realpath(this.config.localRoot);
-    let dirents;
-    try { dirents = await fs.readdir(directory, { withFileTypes: true }); }
-    catch (error) {
-      if (error.code === 'ENOENT') return { entries: null, hidden: 0 };
-      if (error.code === 'ENOTDIR') throw new UserError('Local path is not a directory.');
-      throw error;
-    }
-    // Symlinks and special files are never transferred, so they are not compared.
-    const entries = new Map();
-    for (const dirent of dirents) {
-      if (!dirent.isFile() && !dirent.isDirectory()) continue;
-      if (safeExcluded(relative, dirent.name, this.config.extra)) continue;
-      entries.set(dirent.name, { type: dirent.isFile() ? 'file' : 'directory', size: null, directory });
-    }
-    if (sized) await this.#localSizes(entries, entries.keys());
-    return { entries, hidden: dirents.length - entries.size };
+  noteSynced(relative, sha256) {
+    this.#synced.delete(relative);
+    if (this.#synced.size >= SYNCED_LIMIT) this.#synced.delete(this.#synced.keys().next().value);
+    this.#synced.set(relative, sha256);
   }
 
-  // Fill in the sizes of the named local files. A directory entry has no
-  // size, so each file is asked for its own. A group at a time is several
-  // times faster than one by one, and does not hold a request per file in
-  // memory, as asking for all at once would.
-  async #localSizes(entries, names) {
-    const files = [...names].map(name => [name, entries.get(name)]).filter(([, entry]) => entry?.type === 'file');
-    for (let start = 0; start < files.length; start += LOCAL_STAT_GROUP) {
-      await Promise.all(files.slice(start, start + LOCAL_STAT_GROUP).map(async ([name, entry]) => {
-        entry.size = (await fs.lstat(path.join(entry.directory, name))).size;
-      }));
-    }
+  // Whether the server's version is not the one the local copy started from.
+  // Null if this session has not seen the two in sync, so it cannot tell. A
+  // file that is new to the server has nothing there to lose.
+  #changedSinceSync(relative, remoteSha256) {
+    const synced = this.#synced.get(relative);
+    if (synced === undefined) return remoteSha256 === null ? false : null;
+    return synced !== remoteSha256;
   }
 
-  // The entries of one remote directory that the tools may see, by name, and
-  // how many others it has (hidden).
-  async #remoteEntries(client, relative) {
-    const entries = new Map();
-    const listing = await client.list(relative || '.');
-    const visible = this.#visible(relative, listing);
-    for (const item of visible) {
-      // A directory's listed size (often 4096) says nothing about its contents.
-      const directory = item.type === FileType.Directory;
-      entries.set(item.name, { type: directory ? 'directory' : 'file', size: !directory && Number.isFinite(item.size) ? item.size : null });
-    }
-    return { entries, hidden: listing.length - visible.length };
-  }
-
-  // How one name differs between a local and a remote directory, judged by
-  // type and size alone. Either side may lack the name.
-  #status(name, mine, theirs) {
-    const entry = { name, type: (mine ?? theirs).type, status: null, localBytes: mine?.size ?? null, remoteBytes: theirs?.size ?? null };
-    if (!theirs) entry.status = 'localOnly';
-    else if (!mine) entry.status = 'remoteOnly';
-    else if (mine.type !== theirs.type) { entry.type = 'mixed'; entry.status = 'typeDiffers'; }
-    else if (mine.type === 'directory') entry.status = 'both';
-    else if (theirs.size === null || mine.size !== theirs.size) entry.status = theirs.size === null ? 'sizeUnknown' : 'sizeDiffers';
-    else entry.status = 'sameSize';
-    return entry;
-  }
-
-  // Compare one local directory with its remote counterpart. It reads
-  // listings, and with hash also the contents of same-size files. One level
-  // deep it reports every entry, in pages. With recursive it also descends
-  // into directories that exist on both sides and reports only what differs.
-  // A page's cursor is the last name it showed. A recursive call's cursor is
-  // the path it stopped in front of, which the next call examines first.
-  async compare(relative = '', cursor = '', hash = false, recursive = false, signal) {
-    relative = safePath(relative, this.config.extra, { allowRoot: true });
-    // One level deep, a page shows 200 names of a directory that may hold
-    // many more, and every page reads the directory again. Only the names
-    // on the page then need their sizes.
-    const { entries: local, hidden: localStart } = await this.#localEntries(relative, recursive);
-    return this.withClient(async client => {
-      const found = relative ? await this.entry(client, relative) : { type: FileType.Directory };
-      if (found && found.type !== FileType.Directory) throw new UserError('Remote path is not a directory.');
-      const { entries: remote, hidden: remoteStart } = found ? await this.#remoteEntries(client, relative) : { entries: null, hidden: 0 };
-      // Entries the tools cannot show, so that a side which lacks a name is
-      // not taken to lack the file. One level deep they are those of the
-      // directory, on every page. A recursive call adds up the directories
-      // it examines for the first time, so that the calls of one compare
-      // count each directory once.
-      const counted = !recursive || !cursor;
-      let localHidden = counted ? localStart : 0;
-      let remoteHidden = counted ? remoteStart : 0;
-      const sorted = (mine, theirs) => [...new Set([...(mine?.keys() ?? []), ...(theirs?.keys() ?? [])])].sort(byName);
-      let hashed = 0;
-      let hashLimited = false;
-      // Same-size files a recursive call without hash left out of its result.
-      let sameSizeSkipped = 0;
-      // Read both copies of a same-size file, while the hash budget lasts.
-      // False if the file was left unread because the budget is spent. A file
-      // over REMOTE_MAX_FILE_BYTES is never read: it becomes overLimit, and
-      // since a later call would not read it either, it costs no budget and
-      // is no reason to stop.
-      const settle = async (entry, child) => {
-        if (!hash || entry.status !== 'sameSize') return true;
-        if (entry.localBytes > this.config.maxBytes) {
-          entry.status = 'overLimit';
-          return true;
-        }
-        if (hashed >= COMPARE_HASH_LIMIT) {
-          hashLimited = true;
-          return false;
-        }
-        stopIfCancelled(signal);
-        hashed++;
-        const [localFile, remoteFile] = [await this.localFile(child), await this.readRemote(client, child, signal)];
-        entry.status = localFile.sha256 === remoteFile?.sha256 ? 'same' : 'differs';
-        return true;
-      };
-      const entries = [];
-      let truncated = false;
-      let nextCursor = null;
-      if (recursive) {
-        // Finding the start took one listing for each part of its path. The
-        // directories that lead back to the cursor are listed again, to go on
-        // with what follows the cursor in each. Both count like any other.
-        // `fresh` says this call examined something an earlier one had not:
-        // until then no limit stops it, so that a start or a cursor deeper
-        // than the directory limit still moves forward.
-        let directories = 1 + (relative ? relative.split('/').length : 0);
-        let fresh = false;
-        const stop = shown => {
-          truncated = true;
-          nextCursor = shown;
-        };
-        // Depth first in name order, so the result reads like a sorted tree
-        // and a path says where a call stopped. `resume` is what is left of
-        // the cursor below this directory: names before its first part were
-        // examined by an earlier call.
-        const walk = async (prefix, mine, theirs, resume) => {
-          for (const name of sorted(mine, theirs)) {
-            if (resume && name < resume[0]) continue;
-            const below = resume && name === resume[0] && resume.length > 1 ? resume.slice(1) : null;
-            resume = null;
-            const shown = prefix ? `${prefix}/${name}` : name;
-            const child = relative ? `${relative}/${shown}` : shown;
-            const entry = this.#status(name, mine?.get(name), theirs?.get(name));
-            if (entry.status === 'both') {
-              if (!below) {
-                if (directories >= COMPARE_TREE_DIRECTORIES && fresh) return stop(shown);
-                fresh = true;
-              }
-              stopIfCancelled(signal);
-              directories++;
-              const mineBelow = await this.#localEntries(child);
-              const theirsBelow = await this.#remoteEntries(client, child);
-              if (!below) {
-                localHidden += mineBelow.hidden;
-                remoteHidden += theirsBelow.hidden;
-              }
-              await walk(shown, mineBelow.entries, theirsBelow.entries, below);
-              if (truncated) return;
-            } else {
-              if (!await settle(entry, child)) return stop(shown);
-              fresh = true;
-              if (entry.status === 'same') continue;
-              // Without hash a same-size file is taken as unchanged and only
-              // counted. With hash none is left sameSize: one too large to
-              // read is reported as overLimit.
-              if (entry.status === 'sameSize') {
-                sameSizeSkipped++;
-                continue;
-              }
-              if (entries.length >= LIST_LIMIT) return stop(shown);
-              entries.push({ ...entry, name: shown });
-            }
-          }
-        };
-        await walk('', local, remote, cursor ? cursor.split('/') : null);
-      } else {
-        const names = sorted(local, remote).filter(name => name > cursor);
-        const page = names.slice(0, LIST_LIMIT);
-        truncated = names.length > LIST_LIMIT;
-        nextCursor = truncated ? page.at(-1) : null;
-        if (local) await this.#localSizes(local, page);
-        for (const name of page) {
-          const entry = this.#status(name, local?.get(name), remote?.get(name));
-          // The page ends in front of the first file the budget left unread,
-          // so its cursor leads the next call to that file. A page ending
-          // there would otherwise show it as sameSize with no way forward.
-          if (!await settle(entry, relative ? `${relative}/${name}` : name)) {
-            truncated = true;
-            nextCursor = entries.at(-1).name;
-            break;
-          }
-          entries.push(entry);
-        }
-      }
-      return {
-        path: relative,
-        localExists: local !== null,
-        remoteExists: remote !== null,
-        entries,
-        truncated,
-        nextCursor,
-        // An empty result then says how much of it rests on sizes alone.
-        ...(recursive && !hash ? { sameSizeSkipped } : {}),
-        ...(hash ? { hashLimited } : {}),
-        ...(localHidden ? { localHidden } : {}),
-        ...(remoteHidden ? { remoteHidden } : {})
-      };
-    }, signal);
+  // See compare.js.
+  compare(relative = '', cursor = '', hash = false, recursive = false, signal) {
+    return compareDirectories(this, { relative, cursor, hash, recursive, signal });
   }
 
   async #remoteEntry(client, relative) {
@@ -585,7 +426,8 @@ export class FtpWorkspace {
     }
   }
 
-  async localFile(relative) {
+  // chunks: an array that collects the content, up to DIFF_INPUT_BYTES.
+  async localFile(relative, chunks) {
     const { file, handle, mode } = await this.#openLocal(relative);
     if (!handle) return { file, sha256: null };
     const hash = createHash('sha256');
@@ -594,6 +436,7 @@ export class FtpWorkspace {
       for await (const chunk of this.#localChunks(handle, { reuseBuffer: true })) {
         hash.update(chunk);
         bytes += chunk.length;
+        if (chunks && bytes <= DIFF_INPUT_BYTES) chunks.push(Buffer.from(chunk));
       }
     } finally {
       await handle.close();
@@ -603,72 +446,123 @@ export class FtpWorkspace {
 
   async download(relative, expectedLocalSha256, signal) {
     relative = safePath(relative, this.config.extra);
+    return this.#withWrite(() => this.withClient(client => this.#download(client, relative, expectedLocalSha256, signal), signal), signal);
+  }
+
+  // Download several named files over one connection. A local file that
+  // differs is kept and reported, never replaced: that takes a call of its
+  // own, which names the version to discard. Anything else that fails stops
+  // the batch, since a lost connection would fail for each file after it.
+  async downloadBatch(paths, signal) {
+    const relatives = batchPaths(paths, this.config.extra);
     return this.#withWrite(() => this.withClient(async client => {
-      const entry = await this.#remoteEntry(client, relative);
-      if (!entry) throw new UserError('Remote file does not exist.');
-      const local = await this.localFile(relative);
-      if (local.sha256 !== null && expectedLocalSha256 !== local.sha256) {
-        // A listed size other than the local one settles that the files
-        // differ, without reading the remote file. A listing that is wrong
-        // costs the caller a second call and nothing else: the local file is
-        // replaced only by a transfer that was read and compared in full.
-        if (Number.isSafeInteger(entry.size) && entry.size !== local.bytes) {
-          throw new UserError(`Local file differs. Its SHA-256 is ${local.sha256}; replacing it discards the local changes. Tell the user, and pass this hash as expectedLocalSha256 only once they agree.`);
-        }
-        const remote = await this.#readRemote(client, relative, entry, { signal });
-        const latest = await this.localFile(relative);
-        if (latest.sha256 === remote.sha256) return { path: relative, status: 'unchanged', ...remote };
-        if (latest.sha256 === null) throw new UserError('Local file changed during download; retry after reviewing it.');
-        throw new UserError(`Local file differs. Its SHA-256 is ${latest.sha256}; replacing it discards the local changes. Tell the user, and pass this hash as expectedLocalSha256 only once they agree.`);
-      }
-      await fs.mkdir(path.dirname(local.file), { recursive: true });
-      await localPath(this.config.localRoot, relative, this.config.extra);
-      const temp = path.join(path.dirname(local.file), `.mcp-download-${randomUUID()}.tmp`);
-      const handle = await fs.open(temp, 'wx', 0o600);
-      let unchanged;
-      try {
-        let remote;
-        try { remote = await this.#readRemote(client, relative, entry, { destination: handle, signal }); }
-        finally { await handle.close(); }
-        const latest = await this.localFile(relative);
-        if (latest.sha256 === remote.sha256) {
-          unchanged = { path: relative, status: 'unchanged', ...remote };
-        } else {
-          if (latest.sha256 !== local.sha256) {
-            throw new UserError('Local file changed during download; retry after reviewing it.');
-          }
+      const files = [];
+      for (const [index, relative] of relatives.entries()) {
+        try {
           stopIfCancelled(signal);
-          if (latest.mode !== undefined && process.platform !== 'win32') await fs.chmod(temp, latest.mode);
-          await fs.rename(temp, local.file);
-          return { path: relative, status: 'downloaded', ...remote };
+          files.push(await this.#download(client, relative, undefined, signal));
+        } catch (error) {
+          if (error.localSha256) {
+            files.push({ path: relative, status: 'localDiffers', localSha256: error.localSha256 });
+            continue;
+          }
+          const kept = files.filter(file => file.status === 'localDiffers').map(file => file.path);
+          const done = files.filter(file => file.status !== 'localDiffers').map(file => file.path);
+          throw batchStopped(error, {
+            before: [done.length && `Downloaded ${done.join(', ')}.`, kept.length && `Kept local files that differ: ${kept.join(', ')}.`],
+            files, relative, notAttempted: relatives.slice(index + 1)
+          });
         }
-      } catch (error) {
-        try { await fs.rm(temp, { force: true }); }
-        catch { throw new UserError(`Download failed and temporary local file may remain at ${path.basename(temp)}.`); }
-        throw error;
       }
-      // The local file already matches. A leftover copy does not change that
-      // result, so report it instead of failing the call.
-      try { await fs.rm(temp, { force: true }); }
-      catch { return { ...unchanged, warning: `Temporary local file may remain at ${path.basename(temp)}; remove it manually.` }; }
-      return unchanged;
+      return { status: 'completed', files };
     }, signal), signal);
   }
 
-  async previewUpload(relative, signal) {
+  async #download(client, relative, expectedLocalSha256, signal) {
+    const entry = await this.#remoteEntry(client, relative);
+    if (!entry) throw new UserError('Remote file does not exist.');
+    const local = await this.localFile(relative);
+    if (local.sha256 !== null && expectedLocalSha256 !== local.sha256) {
+      // A listed size other than the local one settles that the files
+      // differ, without reading the remote file. A listing that is wrong
+      // costs the caller a second call and nothing else: the local file is
+      // replaced only by a transfer that was read and compared in full.
+      if (Number.isSafeInteger(entry.size) && entry.size !== local.bytes) {
+        throw differs(local.sha256);
+      }
+      const remote = await this.#readRemote(client, relative, entry, { signal });
+      const latest = await this.localFile(relative);
+      if (latest.sha256 === remote.sha256) {
+        this.noteSynced(relative, remote.sha256);
+        return { path: relative, status: 'unchanged', ...remote };
+      }
+      if (latest.sha256 === null) throw new UserError('Local file changed during download; retry after reviewing it.');
+      throw differs(latest.sha256);
+    }
+    await fs.mkdir(path.dirname(local.file), { recursive: true });
+    await localPath(this.config.localRoot, relative, this.config.extra);
+    const temp = path.join(path.dirname(local.file), `.mcp-download-${randomUUID()}.tmp`);
+    const handle = await fs.open(temp, 'wx', 0o600);
+    let unchanged;
+    try {
+      let remote;
+      try { remote = await this.#readRemote(client, relative, entry, { destination: handle, signal }); }
+      finally { await handle.close(); }
+      const latest = await this.localFile(relative);
+      if (latest.sha256 === remote.sha256) {
+        this.noteSynced(relative, remote.sha256);
+        unchanged = { path: relative, status: 'unchanged', ...remote };
+      } else {
+        if (latest.sha256 !== local.sha256) {
+          throw new UserError('Local file changed during download; retry after reviewing it.');
+        }
+        stopIfCancelled(signal);
+        if (latest.mode !== undefined && process.platform !== 'win32') await fs.chmod(temp, latest.mode);
+        await fs.rename(temp, local.file);
+        this.noteSynced(relative, remote.sha256);
+        return { path: relative, status: 'downloaded', ...remote };
+      }
+    } catch (error) {
+      try { await fs.rm(temp, { force: true }); }
+      catch { throw new UserError(`Download failed and temporary local file may remain at ${path.basename(temp)}.`); }
+      throw error;
+    }
+    // The local file already matches. A leftover copy does not change that
+    // result, so report it instead of failing the call.
+    try { await fs.rm(temp, { force: true }); }
+    catch { return { ...unchanged, warning: `Temporary local file may remain at ${path.basename(temp)}; remove it manually.` }; }
+    return unchanged;
+  }
+
+  // diff: also show what the upload changes. It puts text of the remote file
+  // into the conversation, so only a caller who asks for it gets it.
+  async previewUpload(relative, signal, { diff = false } = {}) {
     relative = safePath(relative, this.config.extra);
-    const local = await this.#uploadSource(relative);
+    const contents = diff ? { local: [], remote: [] } : null;
+    const local = await this.#uploadSource(relative, contents?.local);
     return this.withClient(async client => {
-      const { changed, record, shown } = await this.#preview(client, relative, local, signal);
-      return { ...shown, uploadToken: changed ? issue(this.previews, record) : null };
+      const { changed, record, shown } = await this.#preview(client, relative, local, signal, contents?.remote);
+      return {
+        ...shown,
+        ...(diff ? this.#diff(shown, contents) : {}),
+        uploadToken: changed ? issue(this.previews, record) : null
+      };
     }, signal);
+  }
+
+  #diff({ path: relative, changed, localBytes, remoteBytes }, { local, remote }) {
+    if (!changed) return { diff: null, diffOmitted: 'unchanged' };
+    if (remoteBytes === null) return { diff: null, diffOmitted: 'newFile' };
+    // Contents over the limit were not collected in full.
+    if (Math.max(localBytes, remoteBytes) > DIFF_INPUT_BYTES) return { diff: null, diffOmitted: 'tooLarge' };
+    return uploadDiff(relative, Buffer.concat(remote), Buffer.concat(local));
   }
 
   // The local file an upload preview is about. On a file system that ignores
   // case, INDEX.php opens index.php, and the upload would create a second
   // file under the wrong name on a server that does not.
-  async #uploadSource(relative) {
-    const local = await this.localFile(relative);
+  async #uploadSource(relative, chunks) {
+    const local = await this.localFile(relative, chunks);
     if (local.sha256 === null) throw new UserError('Local file does not exist.');
     const base = await fs.realpath(this.config.localRoot);
     const actual = path.relative(base, await fs.realpath(local.file)).split(path.sep).join('/');
@@ -679,30 +573,31 @@ export class FtpWorkspace {
   }
 
   // What an upload of one file would do, as stored for the upload (record)
-  // and as returned to the caller (shown).
-  async #preview(client, relative, local, signal) {
+  // and as returned to the caller (shown). chunks: an array that collects the
+  // remote content, unless the listing already says it is too large to show.
+  async #preview(client, relative, local, signal, chunks) {
     // A file in a new remote directory has no remote version yet. The
     // directories are created only by the approved upload.
     const createDirectories = await this.#missingDirectories(client, relative);
-    const remote = createDirectories.length ? null : await this.readRemote(client, relative, signal);
+    const entry = createDirectories.length ? null : await this.#remoteEntry(client, relative);
+    const destination = entry?.size > DIFF_INPUT_BYTES ? undefined : chunks;
+    const remote = entry ? await this.#readRemote(client, relative, entry, { destination, signal }) : null;
     const localSha256 = local.sha256;
     const remoteSha256 = remote?.sha256 ?? null;
     const remoteBytes = remote?.bytes ?? null;
     const changed = localSha256 !== remoteSha256;
+    const remoteChangedSinceSync = changed && this.#changedSinceSync(relative, remoteSha256);
+    if (!changed) this.noteSynced(relative, localSha256);
     return {
       changed,
       record: { relative, localSha256, remoteSha256, remoteBytes, createDirectories },
-      shown: { path: relative, changed, localSha256, remoteSha256, localBytes: local.bytes, remoteBytes, createDirectories }
+      shown: { path: relative, changed, remoteChangedSinceSync, localSha256, remoteSha256, localBytes: local.bytes, remoteBytes, createDirectories }
     };
   }
 
   // Preview several named files and issue one token for those that differ.
   async previewUploadBatch(paths, signal) {
-    if (!Array.isArray(paths) || paths.length < 1 || paths.length > UPLOAD_BATCH_LIMIT) {
-      throw new UserError(`Name between 1 and ${UPLOAD_BATCH_LIMIT} files.`);
-    }
-    const relatives = paths.map(item => safePath(item, this.config.extra));
-    if (new Set(relatives).size !== relatives.length) throw new UserError('Name each file once.');
+    const relatives = batchPaths(paths, this.config.extra);
     // An error in one file would otherwise not say which file it is about.
     const named = async (relative, action) => {
       try { return await action(); }
@@ -741,9 +636,7 @@ export class FtpWorkspace {
 
   // Upload the files of one batch preview in order. A file that fails stops
   // the batch, since later files may depend on it; the files before it are
-  // complete uploads and stay. The error says so in words and, as details,
-  // in the shape of a result, so a client need not take paths out of a
-  // sentence.
+  // complete uploads and stay.
   async uploadBatch(token, signal) {
     return this.#withWrite(async () => {
       if (this.previews.has(token) && !this.previews.get(token).files) throw new UserError('This token is for one file; pass it to remote_upload with its path.');
@@ -758,13 +651,11 @@ export class FtpWorkspace {
           for (const directory of result.createdDirectories ?? []) created.add(directory);
           uploaded.push(result);
         } catch (error) {
-          const reason = error instanceof UserError ? error.message : failureMessage(error);
-          const before = uploaded.length ? `Uploaded ${uploaded.map(item => item.path).join(', ')}. ` : '';
-          const rest = batch.files.slice(index + 1).map(item => item.relative);
-          const after = rest.length ? ` Not attempted: ${rest.join(', ')}.` : '';
-          const stopped = new UserError(`${before}${file.relative} failed: ${reason}${after} Preview the files that were not uploaded again.`, { cause: error });
-          stopped.details = { status: 'stopped', files: uploaded, failed: { path: file.relative, reason }, notAttempted: rest };
-          throw stopped;
+          throw batchStopped(error, {
+            before: [uploaded.length && `Uploaded ${uploaded.map(item => item.path).join(', ')}.`],
+            files: uploaded, relative: file.relative, notAttempted: batch.files.slice(index + 1).map(item => item.relative),
+            advice: 'Preview the files that were not uploaded again.'
+          });
         }
       }
       return { status: 'uploaded', files: uploaded };
@@ -785,11 +676,8 @@ export class FtpWorkspace {
       if (Number.isSafeInteger(entry.size) && entry.size > limit) throw new UserError(tooLarge);
       const chunks = [];
       const remote = await this.#readRemote(client, relative, entry, { destination: chunks, signal, limit, tooLarge });
-      const data = Buffer.concat(chunks);
-      let text;
-      try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data); }
-      catch { text = null; }
-      if (text === null || text.includes(String.fromCharCode(0))) throw new UserError('Remote file is not UTF-8 text; use remote_download.');
+      const text = decodeText(Buffer.concat(chunks));
+      if (text === null) throw new UserError('Remote file is not UTF-8 text; use remote_download.');
       return { path: relative, ...remote, text };
     }, signal);
   }
@@ -817,11 +705,16 @@ export class FtpWorkspace {
         const current = await this.readRemote(client, relative, signal);
         if (current?.sha256 !== preview.sha256) throw new UserError('Remote file changed since the preview.');
         stopIfCancelled(signal);
-        await client.remove(relative);
+        try { await client.remove(relative); }
+        catch (error) {
+          if (refused(error)) throw new UserError(`The server refused the deletion (${error.code}); ${relative} was not deleted.`, { cause: error });
+          throw new UserError(`Delete could not be confirmed; list the directory of ${relative} before retrying, because the file may be gone.`, { cause: error });
+        }
         let remaining;
         try { remaining = await this.entry(client, relative); }
         catch { throw new UserError('Delete was sent, but it could not be confirmed; list the directory before retrying.'); }
         if (remaining) throw new UserError('Remote file is still present after the delete; inspect it before retrying.');
+        this.#synced.delete(relative);
         return { path: relative, status: 'deleted', sha256: preview.sha256, bytes: preview.bytes };
       }, signal);
     }, signal);
@@ -831,18 +724,9 @@ export class FtpWorkspace {
   // target, and an upload stage may belong to another process right now.
   // Restoring only to a missing sibling avoids replacing a newer file.
   async previewRecovery(action, leftoverPath, targetPath, signal) {
-    const { relative, kind } = recoveryPath(leftoverPath, this.config.extra);
-    if (action === 'restore') {
-      if (kind !== 'backup') throw new UserError('Only a backup file can be restored.');
-      targetPath = safePath(targetPath, this.config.extra);
-      if (path.posix.dirname(targetPath) !== path.posix.dirname(relative)) {
-        throw new UserError('Restore a backup only to a file in its own directory.');
-      }
-    } else if (action === 'remove') {
-      if (!this.config.allowDelete) throw new UserError('Remote cleanup is disabled; set REMOTE_ALLOW_DELETE=true to enable it.');
-      if (kind !== 'upload') throw new UserError('A backup may be the only copy of the previous file; restore it or inspect it with another client.');
-      if (targetPath !== undefined) throw new UserError('Do not name a target when removing an upload temporary file.');
-    } else throw new UserError('Choose restore or remove for recovery.');
+    const request = recoveryRequest(action, leftoverPath, targetPath, this.config);
+    const { relative } = request;
+    targetPath = request.targetPath;
     return this.withClient(async client => {
       if (action === 'restore' && await this.entry(client, targetPath)) {
         throw new UserError('The restore target already exists; inspect both files before deciding what to keep.');
@@ -853,25 +737,18 @@ export class FtpWorkspace {
       return {
         action, leftoverPath: relative, ...(targetPath ? { targetPath } : {}),
         ...snapshot,
-        recoveryToken: issue(this.recoveries, { relative, action, targetPath: targetPath ?? null, ...snapshot })
+        recoveryToken: issue(this.recoveries, { relative, action, targetPath, ...snapshot })
       };
     }, signal);
   }
 
   async recover(action, leftoverPath, targetPath, token, signal) {
-    const { relative, kind } = recoveryPath(leftoverPath, this.config.extra);
-    if (action === 'restore') {
-      if (kind !== 'backup') throw new UserError('Only a backup file can be restored.');
-      targetPath = safePath(targetPath, this.config.extra);
-      if (path.posix.dirname(targetPath) !== path.posix.dirname(relative)) throw new UserError('Restore a backup only to a file in its own directory.');
-    } else if (action === 'remove') {
-      if (!this.config.allowDelete) throw new UserError('Remote cleanup is disabled; set REMOTE_ALLOW_DELETE=true to enable it.');
-      if (kind !== 'upload') throw new UserError('A backup may be the only copy of the previous file; restore it or inspect it with another client.');
-      if (targetPath !== undefined) throw new UserError('Do not name a target when removing an upload temporary file.');
-    } else throw new UserError('Choose restore or remove for recovery.');
+    const request = recoveryRequest(action, leftoverPath, targetPath, this.config);
+    const { relative } = request;
+    targetPath = request.targetPath;
     return this.#withWrite(() => {
       const preview = redeem(this.recoveries, token, relative, 'remote_preview_recovery');
-      if (preview.action !== action || preview.targetPath !== (targetPath ?? null)) {
+      if (preview.action !== action || preview.targetPath !== targetPath) {
         throw new UserError('This recovery token is for a different action or target; preview again.');
       }
       return this.withClient(async client => {
@@ -889,9 +766,7 @@ export class FtpWorkspace {
           if (action === 'restore') await client.rename(relative, targetPath, false);
           else await client.remove(relative);
         } catch (error) {
-          // A numeric code is the server's own reply, so nothing happened.
-          // Anything else, such as a lost connection, leaves that unknown.
-          if (typeof error?.code === 'number') {
+          if (refused(error)) {
             throw new UserError(action === 'restore'
               ? `The server refused the restore (${error.code}); ${relative} was not renamed to ${targetPath}.`
               : `The server refused the removal (${error.code}); ${relative} was not removed.`, { cause: error });
@@ -933,7 +808,11 @@ export class FtpWorkspace {
       const created = [];
       try {
         for (const directory of missing) {
-          await client.mkdir(directory);
+          try { await client.mkdir(directory); }
+          catch (error) {
+            if (refused(error)) throw error;
+            throw new UserError(`Creating remote directory ${directory} could not be confirmed; it may exist now.`, { cause: error });
+          }
           created.push(directory);
           this.#verified.get(client)?.add(directory);
         }
@@ -960,6 +839,7 @@ export class FtpWorkspace {
       if (uploaded?.type !== FileType.File || (Number.isSafeInteger(uploaded.size) && uploaded.size !== stagedFile.bytes)) {
         throw new UserError(`Upload verification failed; inspect the remote file before retrying.${recovery}`);
       }
+      this.noteSynced(relative, stagedFile.sha256);
       const warnings = permissionWarning ? [permissionWarning] : [];
       if (backup) {
         try { await client.remove(backup); }
@@ -1073,7 +953,7 @@ export class FtpWorkspace {
     try { await client.chmod(staged, mode | 0o600); }
     catch (error) {
       // A reply is a refusal, which the check below reports.
-      if (typeof error?.code !== 'number') throw error;
+      if (!refused(error)) throw error;
       refusal = error;
     }
     const limited = await this.#remoteEntry(client, staged);
@@ -1081,14 +961,5 @@ export class FtpWorkspace {
       throw new UserError(`Upload stopped before replacing ${relative}: other accounts on the server could access the new version, because the server does not let its permissions be limited to the current ones (${mode.toString(8).padStart(3, '0')}). The remote file was not changed.`, { cause: refusal });
     }
     return limited;
-  }
-}
-
-function safeExcluded(parent, name, extra) {
-  try {
-    safePath(parent ? `${parent}/${name}` : name, extra);
-    return false;
-  } catch {
-    return true;
   }
 }

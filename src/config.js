@@ -4,6 +4,7 @@ import path from 'node:path';
 import { readKnownHostKeys } from './known-hosts.js';
 import { relativePath, UserError, withinRoot } from './paths.js';
 
+export const DEFAULT_FTP_TIMEOUT_MS = 30_000;
 export const DEFAULT_SFTP_TIMEOUT_MS = 30_000;
 export const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 const FORMER_NAMES = /^FTP_(HOST|USER|PASS|REMOTE_ROOT|LOCAL_ROOT|SECURE|PORT|EXCLUDE|MAX_FILE_BYTES)$/u;
@@ -16,6 +17,28 @@ function sshAgent(value, socket, platform = process.platform) {
   if (socket) return socket;
   if (platform === 'win32') return '\\\\.\\pipe\\openssh-ssh-agent';
   throw new UserError('SFTP_AGENT is auto, but SSH_AUTH_SOCK is not set for this server. Pass SSH_AUTH_SOCK on in the MCP client, or set SFTP_AGENT to the path of the agent socket.');
+}
+
+function milliseconds(env, name, fallback, least) {
+  const value = Number(env[name] || fallback);
+  if (!Number.isSafeInteger(value) || value < least || value > 2_147_483_647) {
+    throw new UserError(`${name} must be an integer between ${least} and 2147483647.`);
+  }
+  return value;
+}
+
+// The names and paths REMOTE_EXCLUDE adds. An entry that could never match
+// is refused: the user would believe that the files it means are excluded.
+function exclusions(value = '') {
+  return value.split(',').map(item => item.trim()).filter(Boolean).map(item => {
+    const rule = item.replace(/\/+$/u, '');
+    try {
+      if (rule.includes('**')) throw new UserError('** is not supported; * matches within one name.');
+      return relativePath(rule);
+    } catch (error) {
+      throw new UserError(`REMOTE_EXCLUDE entry "${item}" is not valid. Use names or paths relative to the root, such as uploads, var/cache, or *.log. ${error.message}`);
+    }
+  });
 }
 
 // `home` is where the user's .ssh/known_hosts is looked up.
@@ -51,14 +74,10 @@ export function loadConfig(env = process.env, { home = os.homedir() } = {}) {
   const defaultPort = protocol === 'sftp' ? 22 : protocol === 'ftps-implicit' ? 990 : 21;
   const port = Number(env.REMOTE_PORT || defaultPort);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new UserError('REMOTE_PORT must be 1–65535.');
-  const extra = (env.REMOTE_EXCLUDE || '').split(',').map(s => s.trim()).filter(Boolean);
-  for (const item of extra) relativePath(item);
+  const extra = exclusions(env.REMOTE_EXCLUDE);
   const maxBytes = Number(env.REMOTE_MAX_FILE_BYTES || 10 * 1024 * 1024);
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 100 * 1024 * 1024) throw new UserError('REMOTE_MAX_FILE_BYTES must be between 1 and 104857600.');
-  const idleTimeoutMs = Number(env.REMOTE_IDLE_TIMEOUT_MS || DEFAULT_IDLE_TIMEOUT_MS);
-  if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 0 || idleTimeoutMs > 2_147_483_647) {
-    throw new UserError('REMOTE_IDLE_TIMEOUT_MS must be an integer between 0 and 2147483647.');
-  }
+  const idleTimeoutMs = milliseconds(env, 'REMOTE_IDLE_TIMEOUT_MS', DEFAULT_IDLE_TIMEOUT_MS, 0);
 
   const allowDelete = { true: true, false: false, undefined: false }[env.REMOTE_ALLOW_DELETE?.trim().toLowerCase()];
   if (allowDelete === undefined) throw new UserError('REMOTE_ALLOW_DELETE must be true or false.');
@@ -68,11 +87,9 @@ export function loadConfig(env = process.env, { home = os.homedir() } = {}) {
   let sftpHostKeySha256 = null;
   let sftpKnownHostKeys = [];
   let sftpTimeoutMs = DEFAULT_SFTP_TIMEOUT_MS;
+  let ftpTimeoutMs = DEFAULT_FTP_TIMEOUT_MS;
   if (protocol === 'sftp') {
-    sftpTimeoutMs = Number(env.SFTP_TIMEOUT_MS || DEFAULT_SFTP_TIMEOUT_MS);
-    if (!Number.isSafeInteger(sftpTimeoutMs) || sftpTimeoutMs < 1 || sftpTimeoutMs > 2_147_483_647) {
-      throw new UserError('SFTP_TIMEOUT_MS must be an integer between 1 and 2147483647.');
-    }
+    sftpTimeoutMs = milliseconds(env, 'SFTP_TIMEOUT_MS', DEFAULT_SFTP_TIMEOUT_MS, 1);
     if (env.SFTP_PRIVATE_KEY_FILE) {
       sftpPrivateKeyFile = path.resolve(env.SFTP_PRIVATE_KEY_FILE);
       if (!fs.statSync(sftpPrivateKeyFile, { throwIfNoEntry: false })?.isFile()) throw new UserError('SFTP_PRIVATE_KEY_FILE must be an existing file.');
@@ -92,10 +109,10 @@ export function loadConfig(env = process.env, { home = os.homedir() } = {}) {
     } else {
       sftpHostKeySha256 = fingerprint;
     }
-  } else if (!password) {
-    throw new UserError('Missing REMOTE_PASSWORD.');
-  } else if (/[\r\n\x00]/u.test(password)) {
-    throw new UserError('REMOTE_PASSWORD contains a character unsupported by FTP.');
+  } else {
+    ftpTimeoutMs = milliseconds(env, 'FTP_TIMEOUT_MS', DEFAULT_FTP_TIMEOUT_MS, 1);
+    if (!password) throw new UserError('Missing REMOTE_PASSWORD.');
+    if (/[\r\n\x00]/u.test(password)) throw new UserError('REMOTE_PASSWORD contains a character unsupported by FTP.');
   }
 
   return {
@@ -103,6 +120,6 @@ export function loadConfig(env = process.env, { home = os.homedir() } = {}) {
     secure: protocol === 'ftps' ? true : protocol === 'ftps-implicit' ? 'implicit' : false,
     remoteRoot: root, localRoot, extra, maxBytes, idleTimeoutMs, allowDelete,
     sftpPrivateKeyFile, sftpPassphrase: env.SFTP_PASSPHRASE, sftpAgent,
-    sftpHostKeySha256, sftpKnownHostKeys, sftpTimeoutMs, warnings
+    sftpHostKeySha256, sftpKnownHostKeys, sftpTimeoutMs, ftpTimeoutMs, warnings
   };
 }

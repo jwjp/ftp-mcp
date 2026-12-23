@@ -84,8 +84,13 @@
           "format": "number"
         },
         {
+          "name": "FTP_TIMEOUT_MS",
+          "description": "FTP and FTPS inactivity timeout in milliseconds (default 30000)",
+          "format": "number"
+        },
+        {
           "name": "REMOTE_EXCLUDE",
-          "description": "Comma-separated extra names or relative paths to exclude"
+          "description": "Comma-separated extra names or relative paths to exclude; * and ? match within one name"
         },
         {
           "name": "REMOTE_MAX_FILE_BYTES",

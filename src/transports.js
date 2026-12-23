@@ -5,7 +5,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Client as FtpClient, FileType } from 'basic-ftp';
 import SftpClient from 'ssh2-sftp-client';
-import { DEFAULT_SFTP_TIMEOUT_MS } from './config.js';
+import { DEFAULT_FTP_TIMEOUT_MS, DEFAULT_SFTP_TIMEOUT_MS } from './config.js';
 import { hostKeyAlgorithms } from './known-hosts.js';
 import { UserError } from './paths.js';
 
@@ -130,7 +130,7 @@ export class FtpTransport {
   // False once the server said it does not know MLST.
   #mlst = true;
 
-  constructor(config, client = new FtpClient(30_000)) {
+  constructor(config, client = new FtpClient(config.ftpTimeoutMs ?? DEFAULT_FTP_TIMEOUT_MS)) {
     this.config = config;
     this.client = client;
   }
@@ -149,7 +149,7 @@ export class FtpTransport {
   async ping() {
     if (this.client.closed) throw new Error('FTP connection is closed.');
     // A connection dropped silently by a firewall or NAT would otherwise wait
-    // for basic-ftp's 30 s timeout before the caller gets a new connection.
+    // for FTP_TIMEOUT_MS before the caller gets a new connection.
     let timer;
     const expired = new Promise((_, reject) => {
       timer = setTimeout(() => {
